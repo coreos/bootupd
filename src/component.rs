@@ -404,7 +404,10 @@ mod tests {
                     tdir.remove_dir_all("usr/lib/efi")?;
                     tdir.remove_dir_all(tdupdates)?;
                     let err = component.get_efi_vendor(&td_usr).unwrap_err();
-                    assert_eq!(err.to_string(), "Failed to find valid target path");
+                    assert!(
+                        format!("{err:#}").ends_with(": Failed to find valid target path"),
+                        "{err:#}"
+                    );
                 }
             }
         }
