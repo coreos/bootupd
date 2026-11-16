@@ -54,6 +54,155 @@ impl ConfigMode {
     }
 }
 
+/// Choose the EFI bootloader to install when neither `--bootloader` nor a
+/// default bootloader says which, from the update payload in `src_root` and
+/// its metadata `meta`, see [`pick_efi_bootloader`].
+#[cfg(efi_arch)]
+fn choose_efi_bootloader(src_root: &Utf8Path, meta: &ContentMetadata) -> Result<Bootloader> {
+    let carried = crate::efi::bootloaders_in_payload(src_root)?;
+    let location = crate::efi::payload_location(src_root)?;
+    pick_efi_bootloader(&carried, &meta.available_bootloaders(), &location)
+}
+
+/// Picks the single bootloader that the EFI update payload carries (`carried`)
+/// and its metadata names (`named`). An empty `named` does not narrow the
+/// choice. `location` is only for error messages.
+///
+/// Narrowing the payload's bootloaders to what the metadata names keeps the
+/// choice for metadata that was not regenerated after adding a component.
+/// Metadata that bootupd 0.4.0 or newer generated for an image without
+/// usr/lib/efi names packages such as grub2-efi-x64, and so no bootloader.
+#[cfg(efi_arch)]
+#[context("Could not determine bootloader. Default bootloader not set")]
+fn pick_efi_bootloader(
+    carried: &[Bootloader],
+    named: &[Bootloader],
+    location: &Path,
+) -> Result<Bootloader> {
+    use crate::efi::bootloader_names;
+    let location = location.display();
+    if carried.is_empty() {
+        anyhow::bail!("The EFI update payload in {location} carries no bootloader");
+    }
+    let candidates = carried
+        .iter()
+        .copied()
+        .filter(|b| named.is_empty() || named.contains(b))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "The EFI update payload in {location} carries {}, but its metadata names {}. Pass --bootloader, or regenerate the metadata",
+            bootloader_names(carried),
+            bootloader_names(named)
+        );
+    }
+    if candidates.len() > 1 {
+        anyhow::bail!(
+            "Multiple bootloaders found as install candidates: {}. Pass --bootloader, or set a default in the image with `bootupctl backend set-default-bootloader`",
+            bootloader_names(&candidates)
+        );
+    }
+    Ok(candidates[0])
+}
+
+/// Whether GRUB, which the BIOS component asks for, is the bootloader when
+/// the EFI component has no default: when the BIOS component installs
+/// (`bios_installs`), or when the EFI payload carries GRUB too (`efi_carries`,
+/// `None` without an EFI component with update metadata). Otherwise GRUB would
+/// only make the EFI component fail, so its payload decides.
+#[cfg(efi_arch)]
+fn bios_decides(bios_installs: bool, efi_carries: Option<&[Bootloader]>) -> bool {
+    bios_installs || efi_carries.is_none_or(|carried| carried.contains(&Bootloader::Grub))
+}
+
+/// The bootloader to install: the one given with `--bootloader`, or
+/// else the EFI component's default, or GRUB when the BIOS component is among
+/// the targets and [`bios_decides`], or the only one the EFI payload offers,
+/// see [`choose_efi_bootloader`]. Without `--bootloader`, a targeted EFI
+/// component needs update metadata. `devices` are those to install to.
+#[cfg(efi_arch)]
+fn install_bootloader(
+    opts: &InstallOpts,
+    target_components: &[&dyn Component],
+    devices: &[Device],
+    source_root_dir: &Dir,
+) -> Result<Bootloader> {
+    Ok(match opts.bootloader {
+        // CLI overrides anything else
+        Some(b) => b,
+        None => {
+            let mut efi_default = None;
+            let mut efi_component_update = None;
+            let mut bios_default = None;
+            let mut bios_component = None;
+
+            for &c in target_components {
+                match c.component_type() {
+                    ComponentType::Bios => {
+                        bios_default = Some(Bootloader::Grub);
+                        bios_component = Some(c);
+                    }
+                    ComponentType::Efi => {
+                        efi_default = c.get_default_bootloader(source_root_dir)?;
+
+                        if efi_default.is_none() {
+                            // We don't want to filter any bootloader
+                            efi_component_update = c.get_component_update(source_root_dir, None)?;
+                        }
+                    }
+                }
+            }
+
+            match (bios_default, efi_default) {
+                // EFI bootloader takes precedence
+                // Take the following example
+                //  - BIOS default = Grub (always)
+                //  - EFI default = GrubCC
+                //
+                //  We can't install GrubCC for BIOS as it's not supported
+                //  So we just default to installing GrubCC
+                (_, Some(eb)) => eb,
+                (Some(bb), None) => {
+                    let src_root = Utf8Path::new(&opts.src_root);
+                    let efi_carries = efi_component_update
+                        .as_ref()
+                        .map(|_| crate::efi::bootloaders_in_payload(src_root))
+                        .transpose()?;
+                    // Whether the BIOS component installs, as
+                    // components_to_install() decides, matters only if the
+                    // EFI payload lacks GRUB, so only then read its metadata.
+                    let efi_lacks_grub = efi_carries
+                        .as_deref()
+                        .is_some_and(|carried| !carried.contains(&Bootloader::Grub));
+                    let bios_installs = match bios_component {
+                        Some(bios) if efi_lacks_grub && !devices.is_empty() => bios
+                            .query_update(source_root_dir, Bootloader::Grub)?
+                            .is_some(),
+                        _ => false,
+                    };
+                    match efi_component_update {
+                        Some(meta) if !bios_decides(bios_installs, efi_carries.as_deref()) => {
+                            choose_efi_bootloader(src_root, &meta)?
+                        }
+                        _ => bb,
+                    }
+                }
+
+                // We still can get the bootloader from the EFI update payload
+                // If there's only ONE bootloader to choose from, then that's the
+                // one to be installed
+                (None, None) => {
+                    let Some(efi_component_update) = efi_component_update else {
+                        anyhow::bail!("Could not determine bootloader. Default bootloader not set")
+                    };
+
+                    choose_efi_bootloader(Utf8Path::new(&opts.src_root), &efi_component_update)?
+                }
+            }
+        }
+    })
+}
+
 pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMode) -> Result<()> {
     let all_components = get_components_impl(opts.auto);
 
@@ -73,11 +222,12 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
             .map(|name| {
                 all_components
                     .get(name.as_str())
+                    .map(|c| c.as_ref())
                     .ok_or_else(|| anyhow!("Unknown component: {name}"))
             })
             .collect::<Result<Vec<_>>>()?
     } else {
-        all_components.values().collect()
+        all_components.values().map(|c| c.as_ref()).collect()
     };
 
     if target_components.is_empty() && !opts.auto {
@@ -115,65 +265,7 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
     }
 
     #[cfg(efi_arch)]
-    let bootloader = match opts.bootloader {
-        // CLI overrides anything else
-        Some(b) => b,
-        None => {
-            let mut efi_default = None;
-            let mut efi_component_update = None;
-            let mut bios_default = None;
-
-            for c in &target_components {
-                use crate::component::ComponentType;
-
-                match c.component_type() {
-                    ComponentType::Bios => {
-                        bios_default = Some(Bootloader::Grub);
-                    }
-                    ComponentType::Efi => {
-                        efi_default = c.get_default_bootloader(&source_root_dir)?;
-
-                        if efi_default.is_none() {
-                            // We don't want to filter any bootloader
-                            efi_component_update =
-                                c.get_component_update(&source_root_dir, None)?;
-                        }
-                    }
-                }
-            }
-
-            match (bios_default, efi_default) {
-                // EFI bootloader takes precedence
-                // Take the following example
-                //  - BIOS default = Grub (always)
-                //  - EFI default = GrubCC
-                //
-                //  We can't install GrubCC for BIOS as it's not supported
-                //  So we just default to installing GrubCC
-                (_, Some(eb)) => eb,
-                (Some(bb), None) => bb,
-
-                // We still can get the bootloader by reading in the EFI component update
-                // If there's only ONE bootloader in the metadata, then that's the one to
-                // be installed
-                (None, None) => {
-                    let Some(efi_component_update) = efi_component_update else {
-                        anyhow::bail!("Could not determine bootloader. Default bootloader not set")
-                    };
-
-                    let available_bootloaders = efi_component_update.available_bootloaders();
-
-                    if available_bootloaders.len() != 1 {
-                        anyhow::bail!(
-                            "Could not determine bootloader. Default bootloader not set. Multiple bootloaders found as install candidates"
-                        )
-                    }
-
-                    available_bootloaders[0]
-                }
-            }
-        }
-    };
+    let bootloader = install_bootloader(opts, &target_components, devices, &source_root_dir)?;
 
     #[cfg(not(efi_arch))]
     let bootloader = Bootloader::Grub;
@@ -1101,5 +1193,285 @@ initrdefi /ostree/rhcos-bf3b382/initramfs.img
 ";
         assert_eq!(expected, stripped_content);
         Ok(())
+    }
+
+    #[test]
+    #[cfg(efi_arch)]
+    fn test_pick_efi_bootloader() {
+        use Bootloader::{Grub, GrubCC, Systemd};
+        let location = Path::new("usr/lib/efi");
+        // What the payload carries, what the metadata names, and the choice
+        let cases: &[(&[Bootloader], &[Bootloader], Option<Bootloader>)] = &[
+            // An image without usr/lib/efi, whose metadata names packages
+            (&[Grub], &[], Some(Grub)),
+            (&[Grub], &[Grub], Some(Grub)),
+            (&[GrubCC], &[GrubCC], Some(GrubCC)),
+            (&[Grub, Systemd], &[Grub, Systemd], None),
+            // Metadata not regenerated after adding systemd-boot,
+            (&[Grub, Systemd], &[Grub], Some(Grub)),
+            // or after removing it
+            (&[Grub], &[Grub, Systemd], Some(Grub)),
+            (&[], &[], None),
+            (&[Systemd], &[Grub], None),
+        ];
+        for (carried, named, expected) in cases {
+            let chosen = pick_efi_bootloader(carried, named, location);
+            assert_eq!(
+                chosen.as_ref().ok(),
+                expected.as_ref(),
+                "{carried:?} {named:?}: {chosen:?}"
+            );
+        }
+        let message = |carried: &[Bootloader], named: &[Bootloader]| {
+            format!(
+                "{:#}",
+                pick_efi_bootloader(carried, named, location).unwrap_err()
+            )
+        };
+        let several = message(&[Grub, Systemd], &[Grub, Systemd]);
+        assert!(
+            several.contains("candidates: grub, systemd. Pass --bootloader, or set a default"),
+            "{several}"
+        );
+        let none = message(&[], &[]);
+        assert!(
+            none.ends_with("in usr/lib/efi carries no bootloader"),
+            "{none}"
+        );
+        let other = message(&[Systemd], &[Grub]);
+        assert!(
+            other.contains("carries systemd, but its metadata names grub. Pass --bootloader"),
+            "{other}"
+        );
+    }
+
+    /// Metadata of an image without usr/lib/efi, as bootupd 0.4.0 writes it
+    #[cfg(efi_arch)]
+    const PACKAGE_METADATA: &str = r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2-efi-x64 1:2.12-58.el10,shim-x64 16.1-1.el10","versions":[{"name":"grub2-efi-x64","evr":"1:2.12-58.el10"},{"name":"shim-x64","evr":"16.1-1.el10"}],"default-bootloader":null}"#;
+
+    /// An empty file at `path` in `root`
+    #[cfg(efi_arch)]
+    fn write_empty(root: &Utf8Path, path: &str) -> Result<()> {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, "")?;
+        Ok(())
+    }
+
+    /// The choice from a payload and its metadata as bootupd writes them
+    #[test]
+    #[cfg(efi_arch)]
+    fn test_choose_efi_bootloader() -> Result<()> {
+        use crate::efi::{BOOTLOADER_BIN, SHIM};
+        let packages: ContentMetadata = serde_json::from_str(PACKAGE_METADATA)?;
+        // As CentOS Stream 10's bootupd 0.2.35 wrote it, naming components
+        let stream10: ContentMetadata = serde_json::from_str(
+            r#"{"timestamp":"2026-10-19T21:00:56Z","version":"grub2-efi-x64-1:2.12-58.el10.x86_64,shim-x64-16.1-1.el10.x86_64","versions":[{"name":"grub2","rpm_evr":"1:2.12-58.el10"},{"name":"shim","rpm_evr":"16.1-1.el10"}]}"#,
+        )?;
+        // As written for usr/lib/efi before systemd-boot was added
+        let components: ContentMetadata = serde_json::from_str(
+            r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2 1:2.12-58.fc45,shim 16.1-7","versions":[{"name":"grub2","evr":"1:2.12-58.fc45"},{"name":"shim","evr":"16.1-7"}],"default-bootloader":null}"#,
+        )?;
+
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        write_empty(root, &format!("usr/lib/bootupd/updates/EFI/centos/{SHIM}"))?;
+        let err = choose_efi_bootloader(root, &packages).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Could not determine bootloader. Default bootloader not set: The EFI update payload in usr/lib/bootupd/updates/EFI carries no bootloader"
+        );
+        write_empty(
+            root,
+            &format!("usr/lib/bootupd/updates/EFI/centos/{BOOTLOADER_BIN}"),
+        )?;
+        assert_eq!(choose_efi_bootloader(root, &packages)?, Bootloader::Grub);
+        assert_eq!(choose_efi_bootloader(root, &stream10)?, Bootloader::Grub);
+
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        for (component, binary) in [
+            ("grub2", BOOTLOADER_BIN),
+            ("shim", SHIM),
+            ("systemd-boot", BOOTLOADER_BIN),
+        ] {
+            write_empty(
+                root,
+                &format!("usr/lib/efi/{component}/1.0-1/EFI/fedora/{binary}"),
+            )?;
+        }
+        assert_eq!(choose_efi_bootloader(root, &components)?, Bootloader::Grub);
+
+        // Metadata naming two versions of grub2, which the payload lacks
+        let two_grub2: ContentMetadata = serde_json::from_str(
+            r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2 1:2.12-56.fc44,grub2 1:2.12-58.fc44,shim 16.1-7","versions":[{"name":"grub2","evr":"1:2.12-56.fc44"},{"name":"grub2","evr":"1:2.12-58.fc44"},{"name":"shim","evr":"16.1-7"}],"default-bootloader":null}"#,
+        )?;
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        for (component, binary) in [("shim", SHIM), ("systemd-boot", BOOTLOADER_BIN)] {
+            write_empty(
+                root,
+                &format!("usr/lib/efi/{component}/1.0-1/EFI/fedora/{binary}"),
+            )?;
+        }
+        let err = choose_efi_bootloader(root, &two_grub2).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .ends_with("carries systemd, but its metadata names grub. Pass --bootloader, or regenerate the metadata"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// A device to install to, for tests that don't look at it
+    #[cfg(efi_arch)]
+    fn test_device() -> Device {
+        serde_json::from_value(serde_json::json!({"name": "vda", "size": 1})).unwrap()
+    }
+
+    /// `install`'s choice, from its options, for the EFI component
+    #[test]
+    #[cfg(efi_arch)]
+    fn test_install_bootloader() -> Result<()> {
+        use crate::efi::{BOOTLOADER_BIN, SHIM};
+        use clap::Parser;
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        for binary in [SHIM, BOOTLOADER_BIN] {
+            write_empty(
+                root,
+                &format!("usr/lib/bootupd/updates/EFI/centos/{binary}"),
+            )?;
+        }
+        std::fs::write(
+            root.join("usr/lib/bootupd/updates/EFI.json"),
+            PACKAGE_METADATA,
+        )?;
+        let src_dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        let components = get_components();
+        let efi = components["EFI"].as_ref();
+        let dest = tempfile::tempdir()?;
+        let dest = Utf8Path::from_path(dest.path()).unwrap();
+        let opts = |root: &Utf8Path, bootloader: &[&str]| {
+            let args = ["install", "--src-root", root.as_str(), "--component", "EFI"];
+            InstallOpts::try_parse_from(args.iter().chain(bootloader).chain([&dest.as_str()]))
+        };
+        assert_eq!(
+            install_bootloader(&opts(root, &[])?, &[efi], &[], &src_dir)?,
+            Bootloader::Grub
+        );
+        // An explicit --bootloader wins, whether or not the payload carries it.
+        let systemd = opts(root, &["--bootloader", "systemd"])?;
+        assert_eq!(
+            install_bootloader(&systemd, &[efi], &[], &src_dir)?,
+            Bootloader::Systemd
+        );
+
+        // A payload with two bootloaders needs a default, unless the BIOS
+        // component is a target, which installs GRUB.
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        for (component, binary) in [
+            ("grub2", BOOTLOADER_BIN),
+            ("shim", SHIM),
+            ("systemd-boot", BOOTLOADER_BIN),
+        ] {
+            write_empty(
+                root,
+                &format!("usr/lib/efi/{component}/1.0-1/EFI/fedora/{binary}"),
+            )?;
+        }
+        let metadata = r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2 1.0-1,shim 1.0-1,systemd-boot 1.0-1","versions":[{"name":"grub2","evr":"1.0-1"},{"name":"shim","evr":"1.0-1"},{"name":"systemd-boot","evr":"1.0-1"}],"default-bootloader":null}"#;
+        let efi_json = root.join("usr/lib/bootupd/updates/EFI.json");
+        std::fs::create_dir_all(efi_json.parent().unwrap())?;
+        std::fs::write(&efi_json, metadata)?;
+        let src_dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        let err = install_bootloader(&opts(root, &[])?, &[efi], &[], &src_dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Multiple bootloaders"),
+            "{err:#}"
+        );
+        let bios = components.get("BIOS").map(|c| c.as_ref());
+        if let Some(bios) = bios {
+            assert_eq!(
+                install_bootloader(&opts(root, &[])?, &[bios, efi], &[], &src_dir)?,
+                Bootloader::Grub
+            );
+        }
+        // The EFI default wins, even over the BIOS component.
+        std::fs::write(
+            &efi_json,
+            metadata.replace(
+                r#""default-bootloader":null"#,
+                r#""default-bootloader":"Systemd""#,
+            ),
+        )?;
+        assert_eq!(
+            install_bootloader(&opts(root, &[])?, &[efi], &[], &src_dir)?,
+            Bootloader::Systemd
+        );
+        if let Some(bios) = bios {
+            assert_eq!(
+                install_bootloader(&opts(root, &[])?, &[bios, efi], &[], &src_dir)?,
+                Bootloader::Systemd
+            );
+            // BIOS metadata isn't read then, even with a device
+            std::fs::write(root.join("usr/lib/bootupd/updates/BIOS.json"), "not json")?;
+            let device = test_device();
+            assert_eq!(
+                install_bootloader(
+                    &opts(root, &[])?,
+                    &[bios, efi],
+                    std::slice::from_ref(&device),
+                    &src_dir
+                )?,
+                Bootloader::Systemd
+            );
+        }
+
+        // A payload with systemd-boot only: the BIOS component's GRUB is
+        // chosen only if BIOS installs, which needs a device and BIOS metadata.
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        for (component, binary) in [("shim", SHIM), ("systemd-boot", BOOTLOADER_BIN)] {
+            write_empty(
+                root,
+                &format!("usr/lib/efi/{component}/1.0-1/EFI/fedora/{binary}"),
+            )?;
+        }
+        let updates = root.join("usr/lib/bootupd/updates");
+        std::fs::create_dir_all(&updates)?;
+        std::fs::write(
+            updates.join("EFI.json"),
+            r#"{"timestamp":"2026-11-16T17:14:09Z","version":"shim 1.0-1,systemd-boot 1.0-1","versions":[{"name":"shim","evr":"1.0-1"},{"name":"systemd-boot","evr":"1.0-1"}],"default-bootloader":null}"#,
+        )?;
+        let src_dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        if let Some(bios) = bios {
+            let device = test_device();
+            let devices = std::slice::from_ref(&device);
+            let choose =
+                |devices| install_bootloader(&opts(root, &[])?, &[bios, efi], devices, &src_dir);
+            assert_eq!(choose(&[])?, Bootloader::Systemd);
+            assert_eq!(choose(devices)?, Bootloader::Systemd);
+            std::fs::write(
+                updates.join("BIOS.json"),
+                r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2-tools 1:2.12-1","versions":[{"name":"grub2-tools","evr":"1:2.12-1"}],"default-bootloader":null}"#,
+            )?;
+            assert_eq!(choose(&[])?, Bootloader::Systemd);
+            assert_eq!(choose(devices)?, Bootloader::Grub);
+        }
+        Ok(())
+    }
+
+    /// GRUB from the BIOS component is the choice when BIOS installs, or the
+    /// EFI payload carries GRUB, or there is no EFI payload to choose from.
+    #[cfg(efi_arch)]
+    #[test]
+    fn test_bios_decides() {
+        use Bootloader::{Grub, Systemd};
+        assert!(bios_decides(true, Some(&[Systemd])));
+        assert!(!bios_decides(false, Some(&[Systemd])));
+        assert!(bios_decides(false, Some(&[Grub, Systemd])));
+        assert!(bios_decides(false, None));
     }
 }

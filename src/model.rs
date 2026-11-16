@@ -30,7 +30,9 @@ pub(crate) struct ContentMetadata {
 }
 
 impl ContentMetadata {
-    /// Returns bootloaders are available for install
+    /// The bootloaders whose components the metadata names, each once, in the
+    /// order it names them. For an image without usr/lib/efi, bootupd 0.4.0
+    /// and newer name packages instead, so this is empty there.
     #[cfg(efi_arch)]
     pub(crate) fn available_bootloaders(&self) -> Vec<Bootloader> {
         let mut available = vec![];
@@ -38,7 +40,12 @@ impl ContentMetadata {
         if let Some(versions) = &self.versions {
             for version in versions {
                 if let Ok(b) = Bootloader::try_from_efi_component_name(&version.name) {
-                    available.push(b);
+                    // If several versions or packages ship the same
+                    // bootloader's component, the metadata names it for each
+                    // of them; list it once.
+                    if !available.contains(&b) {
+                        available.push(b);
+                    }
                 }
             }
         }
