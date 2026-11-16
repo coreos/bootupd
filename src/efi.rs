@@ -27,7 +27,7 @@ use walkdir::WalkDir;
 use bootc_internal_blockdev::Device;
 
 use crate::bootloader::{get_bootloader, Bootloader};
-use crate::bootupd::{RootContext, Sysroot};
+use crate::bootupd::{PayloadBootloaders, RootContext, Sysroot};
 use crate::freezethaw::fsfreeze_thaw_cycle;
 use crate::model::*;
 use crate::ostreeutil;
@@ -491,6 +491,45 @@ impl Component for Efi {
             bootloader,
             Bootloader::Grub | Bootloader::GrubCC | Bootloader::Systemd
         )
+    }
+
+    fn payload_bootloaders(&self, src_root: &str) -> Result<Option<PayloadBootloaders>> {
+        let src_dir = Dir::open_ambient_dir(src_root, ambient_authority())
+            .with_context(|| format!("opening source directory {src_root}"))?;
+        let Some(meta) = self.get_component_update(&src_dir, None)? else {
+            return Ok(None);
+        };
+        // The bootloaders the payload carries that pass the checks `install`
+        // runs before touching the ESP, see Efi::check_payload
+        let src_path = Utf8Path::new(src_root);
+        let carried = carried_bootloaders(src_path)?;
+        if carried.is_empty() {
+            log::warn!(
+                "The EFI update payload in {} carries no bootloader",
+                payload_location(src_path)?.display()
+            );
+        }
+        let mut available = Vec::new();
+        for (bootloader, versions) in carried {
+            match ensure_one_version(bootloader, &versions) {
+                Ok(()) => available.push(bootloader),
+                Err(e) => log::warn!("Cannot install bootloader '{bootloader}': {e:#}"),
+            }
+        }
+        // An unreadable payload is an error, so search all of it for shims
+        // even without a bootloader to install. Like `install`, require
+        // exactly one shim only when there is one.
+        let shims = self.find_shims(src_path.as_std_path(), false)?;
+        if !available.is_empty() {
+            if let Err(e) = ensure_single_shim(shims) {
+                log::warn!("Cannot install {}: {e:#}", bootloader_names(&available));
+                available.clear();
+            }
+        }
+        Ok(Some(PayloadBootloaders {
+            available,
+            default: meta.default_bootloader,
+        }))
     }
 
     fn query_adopt(&self, devices: &Option<Vec<Device>>) -> Result<Option<Adoptable>> {
@@ -1918,6 +1957,217 @@ Boot0003* test";
         Ok(())
     }
 
+    /// What payload_bootloaders adds to bootloaders_in_payload: the metadata,
+    /// its default, and shim
+    #[test]
+    fn test_payload_bootloaders() -> Result<()> {
+        use Bootloader::{Grub, Systemd};
+        #[derive(Debug)]
+        struct Case {
+            /// Module names in the update metadata, `None` without metadata
+            metadata: Option<&'static [&'static str]>,
+            default: Option<Bootloader>,
+            /// The components in usr/lib/efi, `None` without that directory.
+            /// The shim component carries the shim binary.
+            usr_lib_efi: Option<&'static [&'static str]>,
+            /// A legacy update directory with GRUB, and whether it has the
+            /// shim binary as well; `None` without that directory
+            legacy_shim: Option<bool>,
+            expected: Option<&'static [Bootloader]>,
+        }
+        let cases = [
+            Case {
+                metadata: None,
+                default: None,
+                usr_lib_efi: Some(&["grub2", "shim"]),
+                legacy_shim: None,
+                expected: None,
+            },
+            Case {
+                metadata: Some(&["grub2", "shim", "systemd-boot"]),
+                default: Some(Systemd),
+                usr_lib_efi: Some(&["grub2", "shim", "systemd-boot"]),
+                legacy_shim: None,
+                expected: Some(&[Grub, Systemd]),
+            },
+            // `install` needs shim for any bootloader.
+            Case {
+                metadata: Some(&["grub2", "systemd-boot"]),
+                default: None,
+                usr_lib_efi: Some(&["grub2", "systemd-boot"]),
+                legacy_shim: None,
+                expected: Some(&[]),
+            },
+            // Metadata not regenerated after removing systemd-boot, which
+            // is still the default
+            Case {
+                metadata: Some(&["grub2", "shim", "systemd-boot"]),
+                default: Some(Systemd),
+                usr_lib_efi: Some(&["grub2", "shim"]),
+                legacy_shim: None,
+                expected: Some(&[Grub]),
+            },
+            // The metadata of the legacy layout names packages.
+            Case {
+                metadata: Some(&["grub2-efi-x64", "shim-x64"]),
+                default: None,
+                usr_lib_efi: None,
+                legacy_shim: Some(true),
+                expected: Some(&[Grub]),
+            },
+            Case {
+                metadata: Some(&["grub2-efi-x64"]),
+                default: None,
+                usr_lib_efi: None,
+                legacy_shim: Some(false),
+                expected: Some(&[]),
+            },
+        ];
+        let efi = Efi::default();
+        // The answer agrees with `install`, as far as that gets without an ESP.
+        let agrees = |root: &Utf8Path| -> Result<()> {
+            let available = efi
+                .payload_bootloaders(root.as_str())?
+                .map(|p| p.available)
+                .unwrap_or_default();
+            for bootloader in Bootloader::iter() {
+                let err = install_without_esp(root, bootloader).unwrap_err();
+                let installs = format!("{err:#}").contains("no mounted ESP");
+                assert_eq!(
+                    available.contains(&bootloader),
+                    installs,
+                    "{bootloader}: {err:#}"
+                );
+            }
+            Ok(())
+        };
+        for case in &cases {
+            let td = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(td.path()).unwrap();
+            std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+            if let Some(components) = case.usr_lib_efi {
+                std::fs::create_dir_all(root.join(EFILIB))?;
+                for name in components {
+                    let vendor = root.join(EFILIB).join(name).join("1.0-1/EFI/fedora");
+                    std::fs::create_dir_all(&vendor)?;
+                    let binary = if *name == "shim" {
+                        SHIM
+                    } else {
+                        BOOTLOADER_BIN
+                    };
+                    std::fs::write(vendor.join(binary), "")?;
+                }
+            }
+            if let Some(with_shim) = case.legacy_shim {
+                let vendor = root.join(BOOTUPD_UPDATES_DIR).join("EFI/fedora");
+                std::fs::create_dir_all(&vendor)?;
+                std::fs::write(vendor.join(BOOTLOADER_BIN), "")?;
+                if with_shim {
+                    std::fs::write(vendor.join(SHIM), "")?;
+                }
+            }
+            if let Some(names) = case.metadata {
+                let meta = ContentMetadata {
+                    timestamp: chrono::Utc::now(),
+                    version: names.join(","),
+                    versions: Some(
+                        names
+                            .iter()
+                            .map(|name| Module {
+                                name: name.to_string(),
+                                evr: "1.0-1".into(),
+                            })
+                            .collect(),
+                    ),
+                    default_bootloader: case.default,
+                };
+                write_update_metadata(root.as_str(), efi.component_update_data_name(), &meta)?;
+            }
+            let expected = case.expected.map(|available| PayloadBootloaders {
+                available: available.to_vec(),
+                default: case.default,
+            });
+            assert_eq!(
+                efi.payload_bootloaders(root.as_str())?,
+                expected,
+                "{case:?}"
+            );
+            agrees(root)?;
+        }
+
+        // Two shims, which `install` refuses
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        let grub = root.join(EFILIB).join("grub2/1.0-1/EFI/fedora");
+        std::fs::create_dir_all(&grub)?;
+        std::fs::write(grub.join(BOOTLOADER_BIN), "")?;
+        for version in ["1.0-1", "2.0-1"] {
+            let vendor = root
+                .join(EFILIB)
+                .join("shim")
+                .join(version)
+                .join("EFI/fedora");
+            std::fs::create_dir_all(&vendor)?;
+            std::fs::write(vendor.join(SHIM), "")?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert!(payload.available.is_empty(), "{payload:?}");
+        agrees(root)?;
+
+        // Two versions of grub2, which `install` refuses, next to systemd-boot
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        for component in ["grub2/1.0-1", "grub2/2.0-1", "systemd-boot/1.0-1"] {
+            let vendor = root.join(EFILIB).join(component).join("EFI/fedora");
+            std::fs::create_dir_all(&vendor)?;
+            std::fs::write(vendor.join(BOOTLOADER_BIN), "")?;
+        }
+        let shim = root.join(EFILIB).join("shim/1.0-1/EFI/fedora");
+        std::fs::create_dir_all(&shim)?;
+        std::fs::write(shim.join(SHIM), "")?;
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert_eq!(payload.available, [Bootloader::Systemd]);
+        agrees(root)?;
+
+        // An older version of grub2 that an upgrade left empty, which does
+        // not count, and a systemd-boot component whose binary does not have
+        // the name shim loads
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        std::fs::create_dir_all(root.join(EFILIB).join("grub2/1.0-1/EFI"))?;
+        for (component, binary) in [
+            ("grub2/2.0-1", BOOTLOADER_BIN),
+            ("systemd-boot/1.0-1", "systemd-bootx64.efi"),
+            ("shim/1.0-1", SHIM),
+        ] {
+            let vendor = root.join(EFILIB).join(component).join("EFI/fedora");
+            std::fs::create_dir_all(&vendor)?;
+            std::fs::write(vendor.join(binary), "")?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert_eq!(payload.available, [Bootloader::Grub]);
+        agrees(root)?;
+        Ok(())
+    }
+
     #[test]
     fn test_get_system_name() {
         assert_eq!("Fedora", &get_system_name("Fedora release 44 (Forty Four)"));
@@ -2534,6 +2784,40 @@ Boot0003* test";
         std::fs::remove_dir_all(shim("16.1-2"))?;
         let err = install_without_esp(utf8_sysroot, Bootloader::Grub).unwrap_err();
         assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
+    /// An unreadable payload is an error even without a bootloader to
+    /// install, as in one with only shim.
+    #[test]
+    fn test_payload_bootloaders_unreadable_without_bootloader() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        let efi = Efi::default();
+        let meta = ContentMetadata {
+            timestamp: chrono::Utc::now(),
+            version: "shim".into(),
+            versions: Some(vec![Module {
+                name: "shim".into(),
+                evr: "1.0-1".into(),
+            }]),
+            default_bootloader: None,
+        };
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(root.as_str(), efi.component_update_data_name(), &meta)?;
+        let shim = root.join(EFILIB).join("shim/1.0-1/EFI");
+        std::fs::create_dir_all(shim.join("fedora"))?;
+        std::fs::write(shim.join("fedora").join(SHIM), "")?;
+        let available = |root: &Utf8Path| -> Result<_> {
+            Ok(efi.payload_bootloaders(root.as_str())?.map(|p| p.available))
+        };
+        assert_eq!(available(root)?, Some(vec![]));
+        // A directory that cannot be read, below where components are found
+        let (padded, long) = unreadable_below(root);
+        std::fs::create_dir_all(shim.join(&long))?;
+        let err = available(&padded).expect_err("an unreadable payload must not look empty");
+        let enametoolong = os_error_text(libc::ENAMETOOLONG);
+        assert!(format!("{err:#}").contains(&enametoolong), "{err:#}");
         Ok(())
     }
 
