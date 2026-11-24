@@ -103,29 +103,69 @@ fn grub_filetree(root: impl AsRef<Path>) -> Result<FileTree> {
     Ok(FileTree { children })
 }
 
+/// Errors unless `path` is a file, possibly through a symbolic link.
+fn ensure_file(path: &Path) -> Result<()> {
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => bail!("{} is not a file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Failed to find {:?}", path)
+        }
+        Err(e) => Err(e).with_context(|| format!("checking for {}", path.display())),
+    }
+}
+
+/// The grub2-install in `process_root` that `install` runs. Errors unless it
+/// is a file this process may execute, and the GRUB modules it embeds are a
+/// directory holding the `modinfo.sh` it reads first, each of them possibly
+/// through a symbolic link.
+fn grub_install_bin(process_root: &Path) -> Result<PathBuf> {
+    let modules = process_root.join(GRUB_MODULES);
+    match modules.metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => bail!("{} is not a directory", modules.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Failed to find GRUB modules at {}", modules.display())
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("checking for GRUB modules at {}", modules.display()))
+        }
+    }
+    ensure_file(&modules.join("modinfo.sh"))?;
+    let grub_install = process_root.join(GRUB_BIN);
+    ensure_file(&grub_install)?;
+    rustix::fs::access(&grub_install, rustix::fs::Access::EXEC_OK)
+        .with_context(|| format!("{} cannot be run", grub_install.display()))?;
+    Ok(grub_install)
+}
+
+/// Errors unless the grub2-install of [`grub_install_bin`] also runs: one
+/// with execute permission may not, such as a script whose interpreter is
+/// missing. It is asked only for its version, so it writes nothing.
+fn check_grub_install(process_root: &Path) -> Result<()> {
+    let grub_install = grub_install_bin(process_root)?;
+    let mut cmd = Command::new(&grub_install);
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    let cmdout = cmd
+        .output()
+        .with_context(|| format!("{} cannot be run", grub_install.display()))?;
+    if !cmdout.status.success() {
+        std::io::stderr().write_all(&cmdout.stderr)?;
+        bail!("Failed to run {:?}", cmd);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Bios {}
 
 impl Bios {
-    // Return `true` if grub2-modules installed
-    fn check_grub_modules(&self) -> Result<bool> {
-        Path::new("/")
-            .join(GRUB_MODULES)
-            .try_exists()
-            .context("checking for GRUB modules dir")
-    }
-
     // Run grub2-install from the process root, returning that root so
     // callers can identify the installer which was actually used
     fn run_grub_install(&self, dest_root: &str, device: &Device) -> Result<PathBuf> {
-        if !self.check_grub_modules()? {
-            bail!("Failed to find grub2-modules");
-        }
         let process_root = PathBuf::from("/");
-        let grub_install = process_root.join(GRUB_BIN);
-        if !grub_install.exists() {
-            bail!("Failed to find {:?}", grub_install);
-        }
+        let grub_install = grub_install_bin(&process_root)?;
 
         let mut cmd = Command::new(grub_install);
         let boot_dir = Path::new(dest_root).join("boot");
@@ -171,6 +211,13 @@ impl Component for Bios {
 
     fn is_bootloader_supported(&self, bootloader: Bootloader) -> bool {
         matches!(bootloader, Bootloader::Grub)
+    }
+
+    /// Refuses to install without a grub2-install that starts and the GRUB
+    /// modules, which `install` runs from the running system, not from
+    /// `src_root`.
+    fn check_payload(&self, _src_root: &str, _bootloader: Bootloader) -> Result<()> {
+        check_grub_install(Path::new("/"))
     }
 
     fn install(
@@ -415,6 +462,72 @@ mod tests {
     use camino::Utf8Path;
     use chrono::Utc;
     use std::path::PathBuf;
+
+    /// Make `program`, found in `PATH`, the grub2-install of `root`: a link
+    /// to it, since a script of our own could not run where the temporary
+    /// directory is mounted noexec.
+    fn link_grub_install(root: &Path, program: &str) -> Result<PathBuf> {
+        let path = std::env::var_os("PATH").context("PATH is unset")?;
+        let program = std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+            .with_context(|| format!("no {program} in PATH"))?;
+        let bin = root.join(GRUB_BIN);
+        std::fs::create_dir_all(bin.parent().unwrap())?;
+        std::os::unix::fs::symlink(program, &bin)?;
+        Ok(bin)
+    }
+
+    #[test]
+    fn test_grub_install_bin() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir()?;
+        let root = td.path();
+        let modules = root.join(GRUB_MODULES);
+        let err = grub_install_bin(root).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Failed to find GRUB modules at {}", modules.display())
+        );
+        std::fs::create_dir_all(modules.parent().unwrap())?;
+        std::fs::write(&modules, "")?;
+        let err = grub_install_bin(root).unwrap_err();
+        assert!(err.to_string().ends_with("is not a directory"), "{err}");
+        std::fs::remove_file(&modules)?;
+        // An empty directory lacks what grub2-install reads first.
+        std::fs::create_dir_all(&modules)?;
+        let err = grub_install_bin(root).unwrap_err();
+        assert!(err.to_string().contains("modinfo.sh"), "{err}");
+        std::fs::write(modules.join("modinfo.sh"), "")?;
+        let err = grub_install_bin(root).unwrap_err();
+        assert!(err.to_string().contains(GRUB_BIN), "{err}");
+        let bin = root.join(GRUB_BIN);
+        std::fs::create_dir_all(&bin)?;
+        let err = grub_install_bin(root).unwrap_err();
+        assert!(err.to_string().ends_with("is not a file"), "{err}");
+        std::fs::remove_dir(&bin)?;
+        std::fs::write(&bin, "")?;
+        let err = grub_install_bin(root).unwrap_err();
+        assert!(err.to_string().ends_with("cannot be run"), "{err}");
+        // Nor is execute permission enough for a script whose interpreter is
+        // missing. Where the directory is mounted noexec, the permission
+        // check refuses it already.
+        std::fs::write(&bin, "#!/nonexistent\n")?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        let err = check_grub_install(root).unwrap_err();
+        assert!(err.to_string().ends_with("cannot be run"), "{err}");
+        std::fs::remove_file(&bin)?;
+        // One that starts has to succeed too.
+        assert_eq!(link_grub_install(root, "false")?, bin);
+        assert_eq!(grub_install_bin(root)?, bin);
+        let err = check_grub_install(root).unwrap_err();
+        assert!(err.to_string().starts_with("Failed to run"), "{err}");
+        std::fs::remove_file(&bin)?;
+        link_grub_install(root, "true")?;
+        assert_eq!(grub_install_bin(root)?, bin);
+        check_grub_install(root)?;
+        Ok(())
+    }
 
     #[test]
     fn test_query_updatable_content_differs() -> Result<()> {
