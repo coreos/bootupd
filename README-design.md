@@ -47,8 +47,9 @@ deciding if an update is required.
 An update payload must carry the components the system boots from, such as the bootloader.
 Where the installed content includes shim, the payload must carry it too.
 `bootupctl update` refuses a payload which does not, since applying it would remove those
-files from the ESP. Before touching the ESP, `bootupctl backend install` also checks that the
-payload carries the bootloader to install: in `usr/lib/efi`, exactly one version
+files from the ESP. When `bootupctl backend install` installs the EFI component, it also checks
+the EFI update payload before installing any component. The payload must carry the bootloader to
+install: in `usr/lib/efi`, exactly one version
 of the bootloader's component must contain a file with the name shim loads, e.g.
 `grubx64.efi`. Without `usr/lib/efi`, `install` copies the whole legacy update directory,
 `usr/lib/bootupd/updates/EFI`, which can only carry GRUB, and only if it contains that file.
