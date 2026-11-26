@@ -52,8 +52,21 @@ the EFI update payload before installing any component. The payload must carry t
 install: in `usr/lib/efi`, exactly one version
 of the bootloader's component must contain a file with the name shim loads, e.g.
 `grubx64.efi`. Without `usr/lib/efi`, `install` copies the whole legacy update directory,
-`usr/lib/bootupd/updates/EFI`, which can only carry GRUB, and only if it contains that file.
-The payload must also contain exactly one shim binary.
+`usr/lib/bootupd/updates/EFI`, which can only carry GRUB, and only if it contains that file
+and is a directory rather than a symbolic link.
+The payload must also contain exactly one shim binary, which `install` must copy for that bootloader
+to a vendor directory directly below `EFI`. In `usr/lib/efi`, it must come from a `shim` component,
+as updates require; the legacy update directory carries it as it is. The bootloader's file must land in shim's directory under its exact name, from where shim
+loads it: e.g. `EFI/fedora/grubx64.efi` beside `EFI/fedora/shimx64.efi`. The two may come from
+different components. `install` copies the components one over another to the ESP's FAT file
+system, which ignores case and trailing dots and cannot hold symbolic links or some names, while
+the file tree bootupd records and its updates compare names exactly. So the files it copies must
+have names FAT can hold and include no symbolic links, entries whose names would be the same on the
+ESP must be copies of one directory or file at the same path, no entry may have a name that FAT can
+give another one as its short name, such as `RELEAS~1`, and the recorded file tree must hold exactly
+the files `install` copies. `install` refuses an ESP mounted with `nonumtail`: there, FAT gives a long
+name the short name made of its first characters, such as `SHIMAA64.EFI` for `shimaa64-centos.efi`,
+which can be the name of another file it copies.
 
 ## Upgrade edges
 

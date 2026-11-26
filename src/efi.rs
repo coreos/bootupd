@@ -5,6 +5,7 @@
  */
 
 use std::cell::RefCell;
+use std::collections::{hash_map, HashMap};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -312,14 +313,35 @@ impl Efi {
     }
 
     /// Errors unless the update payload in `src_root` has exactly one shim
-    /// binary. After copying the payload, `install` takes the EFI vendor
-    /// directory from it, so it checks this before touching the ESP.
+    /// binary, which can load `bootloader` once installed, see
+    /// [`shim_load_problem`]. After copying the payload, `install` takes the
+    /// EFI vendor directory from the shim binaries anywhere in the payload, so
+    /// it checks this before touching the ESP.
     ///
     /// Unlike the later vendor lookups, this fails on a payload directory that
     /// cannot be read, since one could hide a shim.
-    fn ensure_shim(&self, src_root: &Utf8Path) -> Result<()> {
-        ensure_single_shim(self.find_shims(src_root.as_std_path(), false)?)?;
-        Ok(())
+    fn ensure_shim(&self, src_root: &Utf8Path, bootloader: Bootloader) -> Result<String> {
+        let shim = ensure_single_shim(self.find_shims(src_root.as_std_path(), false)?)?;
+        let vendor = efi_vendor(&shim)?;
+        if let Some(problem) = shim_load_problem(src_root, bootloader, &shim)? {
+            anyhow::bail!("Cannot install bootloader '{bootloader}': {problem}");
+        }
+        Ok(vendor)
+    }
+
+    /// Checks the update payload in `src_root` before `install` touches the
+    /// ESP, see [`Component::check_payload`], and returns the file tree that
+    /// `install` records for `bootloader`, and the EFI vendor directory of the
+    /// shim it checked.
+    fn prepare_install(
+        &self,
+        src_root: &Utf8Path,
+        bootloader: Bootloader,
+    ) -> Result<(filetree::FileTree, String)> {
+        ensure_payload_within(src_root)?;
+        self.ensure_carried(src_root, bootloader)?;
+        let vendor = self.ensure_shim(src_root, bootloader)?;
+        Ok((install_filetree(src_root, bootloader)?, vendor))
     }
 
     /// The shim binaries in the EFI update payload under `sysroot`, in
@@ -337,6 +359,450 @@ impl Efi {
             .find(|p| p.exists())
             .ok_or_else(|| anyhow::anyhow!("Failed to find valid target path"))?;
         find_file_recursive(target, SHIM, skip_unreadable)
+    }
+}
+
+/// The `usr/lib/efi` components that `install` copies to the ESP for
+/// `bootloader`: all but those of other bootloaders. `None` without
+/// `usr/lib/efi`, where it copies the legacy update directory instead.
+fn install_components(
+    src_root: &Utf8Path,
+    bootloader: Bootloader,
+) -> Result<Option<Vec<EFIComponent>>> {
+    if payload_in_usr_lib_efi(src_root)? {
+        get_efi_component_from_usr(src_root, EFILIB, Some(bootloader))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The file tree that `install` records for `bootloader`, read from the
+/// update payload in `src_root`. All of the bootloaders' binaries are named
+/// [`BOOTLOADER_BIN`], the name shim loads, so the tree leaves out the other
+/// bootloaders' components.
+fn install_filetree(src_root: &Utf8Path, bootloader: Bootloader) -> Result<filetree::FileTree> {
+    let src = Dir::open_ambient_dir(src_root, ambient_authority())
+        .with_context(|| format!("opening source directory {src_root}"))?;
+    // Opened within the source root, so that a symbolic link leading out of
+    // it fails
+    let location = payload_location(src_root)?;
+    let dir = src
+        .open_dir(&location)
+        .with_context(|| format!("opening update dir {}", location.display()))?;
+    filetree::FileTree::new_from_dir(&dir, Some(bootloader.dirs_to_skip()))
+}
+
+/// Errors when the update payload's directory in `src_root` leads out of it
+/// through a symbolic link, which [`install_filetree`] refuses, so that no
+/// other check reads outside the source root first. A missing directory is
+/// left to those checks.
+fn ensure_payload_within(src_root: &Utf8Path) -> Result<()> {
+    let src = Dir::open_ambient_dir(src_root, ambient_authority())
+        .with_context(|| format!("opening source directory {src_root}"))?;
+    let location = payload_location(src_root)?;
+    match src.open_dir(&location) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("opening update dir {}", location.display())),
+    }
+}
+
+/// A directory that `install` copies as the ESP's EFI directory
+struct CopySource {
+    /// How to name it in messages
+    name: String,
+    /// Its component in `usr/lib/efi`, `None` for the legacy update directory
+    component: Option<String>,
+    /// Whether it carries the bootloader being installed
+    carries_bootloader: bool,
+    path: PathBuf,
+}
+
+/// Why `install` cannot install `bootloader` with `shim`, the one shim binary
+/// in the update payload in `src_root`, or `None` if it can. It must copy shim
+/// for the bootloader to a vendor directory directly below the ESP's EFI
+/// directory, and the bootloader's binary to the path that shim loads, the
+/// file named [`BOOTLOADER_BIN`] in its own directory, by their exact names,
+/// as bootupd's update checks compare them. In `usr/lib/efi`, shim must be in
+/// a 'shim' component, which updates require too. `install` must also be able
+/// to copy everything it copies, see [`esp_entries`], and record what it
+/// copies, see [`untracked_problem`]. Shim and the bootloader may come from
+/// different components. Errors only when the payload cannot be read.
+fn shim_load_problem(
+    src_root: &Utf8Path,
+    bootloader: Bootloader,
+    shim: &Path,
+) -> Result<Option<String>> {
+    let wanted = bootloader.efi_component_name();
+    // The directories `install` copies, and how to name those that carry the
+    // bootloader
+    let (copied, holder) = match install_components(src_root, bootloader)? {
+        Some(components) => (
+            components
+                .into_iter()
+                .map(|c| CopySource {
+                    name: format!("the '{}' component", c.name),
+                    carries_bootloader: c.name == wanted,
+                    path: src_root.join(&c.path).into_std_path_buf(),
+                    component: Some(c.name),
+                })
+                .collect::<Vec<_>>(),
+            format!("the '{wanted}' component"),
+        ),
+        None => {
+            let updates = payload_location(src_root)?;
+            let path = src_root.as_std_path().join(&updates);
+            // `cp -r` copies a symbolic link as such, which the ESP cannot hold.
+            if file_type_at(&path)?.is_some_and(|t| t.is_symlink()) {
+                return Ok(Some(format!(
+                    "{} is a symbolic link, which cannot be copied to the ESP",
+                    updates.display()
+                )));
+            }
+            let name = updates.display().to_string();
+            let source = CopySource {
+                name: name.clone(),
+                component: None,
+                carries_bootloader: true,
+                path,
+            };
+            (vec![source], name)
+        }
+    };
+    let Some((source, installed)) = copied.iter().find_map(|source| {
+        let installed = shim.strip_prefix(&source.path).ok()?;
+        Some((source, installed))
+    }) else {
+        let dir = shim.parent().unwrap_or(shim);
+        return Ok(Some(format!(
+            "the update payload has {SHIM} only in {}, which is not installed with it",
+            dir.strip_prefix(src_root).unwrap_or(dir).display()
+        )));
+    };
+    // See ensure_boot_components
+    if source.component.as_deref().is_some_and(|c| c != "shim") {
+        return Ok(Some(format!(
+            "{SHIM} is in {}, not in a 'shim' component, which updates require",
+            source.name
+        )));
+    }
+    // bootupd takes the vendor directory's name from shim's directory, and
+    // registers EFI/<vendor>/<shim> with the firmware.
+    let mut parts = installed.iter();
+    let (Some(vendor), Some(_), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(Some(format!(
+            "{SHIM} would be installed as EFI/{}, not directly in a vendor directory such as EFI/fedora",
+            installed.display()
+        )));
+    };
+    let untracked = bootloader.dirs_to_skip();
+    let entries = match esp_entries(&copied, &untracked)? {
+        Ok(entries) => entries,
+        Err(problem) => return Ok(Some(problem)),
+    };
+    if let Some(problem) = untracked_problem(src_root, &untracked)? {
+        return Ok(Some(problem));
+    }
+    let loader = Path::new(vendor).join(BOOTLOADER_BIN);
+    match entries.get(&filetree::fat_key(&loader)) {
+        Some(entry) if entry.file.is_some() && entry.from_bootloader => {
+            if entry.path != loader {
+                return Ok(Some(format!(
+                    "{SHIM} would load EFI/{}, which {holder} provides only as EFI/{}, a name bootupd's update checks do not recognize",
+                    loader.display(),
+                    entry.path.display()
+                )));
+            }
+        }
+        _ => {
+            return Ok(Some(format!(
+                "{SHIM} would load EFI/{}, which {holder} does not provide",
+                loader.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// An entry that `install` creates below the ESP's EFI directory
+struct EspEntry {
+    /// Its path below EFI in the first directory that provides it
+    path: PathBuf,
+    /// The file it is copied from, `None` for a directory
+    file: Option<PathBuf>,
+    /// The name of that directory, see [`CopySource`]
+    source: String,
+    /// Whether a directory that carries the bootloader provides it
+    from_bootloader: bool,
+}
+
+/// The entries that `install` creates below the ESP's EFI directory by
+/// copying `copied` one over another, by their [`filetree::fat_key`], or why it cannot.
+/// The ESP's FAT file system cannot hold symbolic links, special files, or
+/// some names, and entries whose names differ only in case or trailing dots
+/// are the same entry there. bootupd's file tree and updates compare names
+/// exactly, so entries that share an entry must have the same path, and
+/// files the same contents too. The file tree also leaves out entries named
+/// `untracked`, or starting with its temporary prefix, which `install` would
+/// still copy. Errors only when the payload cannot be read.
+fn esp_entries(
+    copied: &[CopySource],
+    untracked: &[&str],
+) -> Result<std::result::Result<HashMap<Vec<u8>, EspEntry>, String>> {
+    let mut entries = HashMap::<Vec<u8>, EspEntry>::new();
+    for source in copied {
+        for entry in WalkDir::new(&source.path).min_depth(1).sort_by_file_name() {
+            let entry = entry.map_err(|e| walk_error(e, &source.path))?;
+            let path = entry.path().strip_prefix(&source.path)?.to_path_buf();
+            let file_type = entry.file_type();
+            let name = entry.file_name();
+            let problem = if fat_refuses(name) {
+                Some("a name the ESP's FAT file system cannot hold")
+            } else if name.to_str().is_some_and(|n| untracked.contains(&n)) {
+                Some("named like another bootloader's component, which bootupd would copy but not record")
+            } else if fat_short_name_like(name) {
+                Some("a name the ESP's FAT file system may give another entry as its short name")
+            } else if entry.depth() == 1 && too_long_to_stage(name) {
+                Some("a name too long for bootupd to stage when it updates it")
+            } else if reserved_name(name) {
+                Some("a name bootupd reserves for temporary files")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Ok(Err(format!(
+                    "{} has EFI/{}, {problem}",
+                    source.name,
+                    path.display()
+                )));
+            }
+            if file_type.is_symlink() {
+                return Ok(Err(format!(
+                    "{} has a symbolic link at EFI/{}, which cannot be copied to the ESP",
+                    source.name,
+                    path.display()
+                )));
+            } else if !file_type.is_file() && !file_type.is_dir() {
+                return Ok(Err(format!(
+                    "{} has EFI/{}, which is neither a file nor a directory and cannot be copied to the ESP",
+                    source.name,
+                    path.display()
+                )));
+            }
+            // The file tree drops the first three parts of a path whose third
+            // part is EFI, as in usr/lib/efi, while the legacy update directory
+            // is copied as it is.
+            if source.component.is_none()
+                && file_type.is_file()
+                && path.iter().nth(2).is_some_and(|part| part == "EFI")
+            {
+                let recorded = path.iter().skip(3).collect::<PathBuf>();
+                return Ok(Err(format!(
+                    "{} has EFI/{}, which bootupd would record as EFI/{}",
+                    source.name,
+                    path.display(),
+                    recorded.display()
+                )));
+            }
+            // FAT keeps file sizes in 32 bits.
+            if file_type.is_file()
+                && entry
+                    .metadata()
+                    .map_err(|e| walk_error(e, &source.path))?
+                    .len()
+                    > u64::from(u32::MAX)
+            {
+                return Ok(Err(format!(
+                    "{} has EFI/{}, a file too large for the ESP's FAT file system",
+                    source.name,
+                    path.display()
+                )));
+            }
+            let file = file_type.is_file().then(|| entry.path().to_path_buf());
+            match entries.entry(filetree::fat_key(&path)) {
+                hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(EspEntry {
+                        path,
+                        file,
+                        source: source.name.clone(),
+                        from_bootloader: source.carries_bootloader,
+                    });
+                }
+                hash_map::Entry::Occupied(mut occupied) => {
+                    let first = occupied.get_mut();
+                    let what = match (&first.file, &file) {
+                        (None, None) if first.path != path => {
+                            Some("directory on the ESP, under two names")
+                        }
+                        (None, None) => None,
+                        (Some(_), Some(_)) if first.path != path => {
+                            Some("file on the ESP, under two names")
+                        }
+                        (Some(a), Some(b)) => (!same_contents(a, b)?)
+                            .then_some("file on the ESP, with different contents"),
+                        _ => Some("entry on the ESP, one a directory and the other a file"),
+                    };
+                    if let Some(what) = what {
+                        return Ok(Err(format!(
+                            "EFI/{} from {} and EFI/{} from {} would be the same {what}",
+                            first.path.display(),
+                            first.source,
+                            path.display(),
+                            source.name
+                        )));
+                    }
+                    first.from_bootloader |= source.carries_bootloader;
+                }
+            }
+        }
+    }
+    Ok(Ok(entries))
+}
+
+/// Whether Linux's vfat refuses to create an entry named `name`, as its
+/// `vfat_valid_longname` and `vfat_bad_char` do once it has dropped trailing
+/// dots: a name that is then empty, ends in a space, has 256 bytes or more,
+/// or has a character vfat does not allow, or one of more than 255 UTF-16
+/// code units.
+fn fat_refuses(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    let name = &bytes[..bytes.iter().rposition(|b| *b != b'.').map_or(0, |i| i + 1)];
+    name.is_empty()
+        || name.ends_with(b" ")
+        || name.len() >= 256
+        || name.iter().any(|b| *b < 0x20 || br#"*?<>|":\"#.contains(b))
+        || std::str::from_utf8(name).is_ok_and(|n| n.encode_utf16().count() > 255)
+}
+
+/// Whether `name`, of an entry directly below EFI, is too long for FAT once
+/// [`filetree::apply_diff`] prefixes it with [`filetree::TMP_PREFIX`] to stage
+/// an update of it, see [`fat_refuses`].
+fn too_long_to_stage(name: &std::ffi::OsStr) -> bool {
+    let prefix = filetree::TMP_PREFIX.len();
+    let bytes = name.as_encoded_bytes();
+    let len = bytes.iter().rposition(|b| *b != b'.').map_or(0, |i| i + 1);
+    len + prefix >= 256
+        || std::str::from_utf8(&bytes[..len]).is_ok_and(|n| n.encode_utf16().count() + prefix > 255)
+}
+
+/// Whether `name` has the form of a short name that Linux's vfat makes up for
+/// a long name, such as `RELEAS~1` for `release-notes`: 8.3, with a `~` before
+/// a digit. Another entry could already have it when `install` copies `name`.
+fn fat_short_name_like(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    // vfat drops trailing dots when it looks a name up.
+    let name = name.trim_end_matches('.');
+    let (base, ext) = name.split_once('.').unwrap_or((name, ""));
+    // Short names keep a byte for each character, in the ESP's code page.
+    (1..=8).contains(&base.chars().count())
+        && ext.chars().count() <= 3
+        && !ext.contains('.')
+        && base
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+}
+
+/// Whether `name` starts with the prefix of bootupd's temporary files, in any
+/// case, since the ESP's FAT file system ignores case.
+fn reserved_name(name: &std::ffi::OsStr) -> bool {
+    let (name, prefix) = (name.as_encoded_bytes(), filetree::TMP_PREFIX.as_bytes());
+    name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Why the file tree that `install` records from `usr/lib/efi` would hold a
+/// file that it does not copy, or `None`. The tree takes in everything in
+/// `usr/lib/efi` but the components named `untracked` and entries named so
+/// below them, while `install` copies only the components' `EFI` directories,
+/// see [`esp_entries`]. Errors only when the payload cannot be read.
+fn untracked_problem(src_root: &Utf8Path, untracked: &[&str]) -> Result<Option<String>> {
+    if !payload_in_usr_lib_efi(src_root)? {
+        return Ok(None);
+    }
+    let root = src_root.join(EFILIB);
+    let mut walk = WalkDir::new(&root)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry.map_err(|e| walk_error(e, root.as_std_path()))?;
+        let file_type = entry.file_type();
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| untracked.contains(&n)) {
+            // Not recorded, and not copied
+            if file_type.is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.depth() == 3 && name == "EFI" && file_type.is_dir() {
+            // A component's EFI directory, see esp_entries
+            walk.skip_current_dir();
+            continue;
+        }
+        let rel = entry.path().strip_prefix(&root)?;
+        if reserved_name(name) {
+            return Ok(Some(format!(
+                "{EFILIB}/{} has a name bootupd reserves for temporary files",
+                rel.display()
+            )));
+        }
+        if !file_type.is_dir() {
+            return Ok(Some(format!(
+                "{EFILIB}/{} is not in a component's EFI directory, so bootupd would record it without copying it",
+                rel.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the files `a` and `b` have the same contents, compared a block at
+/// a time so that large files take little memory
+fn same_contents(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    const BLOCK: u64 = 64 * 1024;
+    let open = |path: &Path| -> Result<(std::fs::File, u64)> {
+        let context = || format!("Reading {}", path.display());
+        let file = std::fs::File::open(path).with_context(context)?;
+        let len = file.metadata().with_context(context)?.len();
+        Ok((file, len))
+    };
+    let ((mut a_file, a_len), (mut b_file, b_len)) = (open(a)?, open(b)?);
+    if a_len != b_len {
+        return Ok(false);
+    }
+    let mut a_block = Vec::with_capacity(BLOCK as usize);
+    let mut b_block = Vec::with_capacity(BLOCK as usize);
+    loop {
+        for (file, block, path) in [
+            (&mut a_file, &mut a_block, a),
+            (&mut b_file, &mut b_block, b),
+        ] {
+            block.clear();
+            file.take(BLOCK)
+                .read_to_end(block)
+                .with_context(|| format!("Reading {}", path.display()))?;
+        }
+        if a_block != b_block {
+            return Ok(false);
+        }
+        if a_block.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// The type of the file at `path`, not following a symbolic link, as
+/// [`holds_file`] sees files, or `None` without one. Other errors are
+/// returned.
+fn file_type_at(path: &Path) -> Result<Option<std::fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Checking for {}", path.display())),
     }
 }
 
@@ -502,6 +968,7 @@ impl Component for Efi {
         // The bootloaders the payload carries that pass the checks `install`
         // runs before touching the ESP, see Efi::check_payload
         let src_path = Utf8Path::new(src_root);
+        ensure_payload_within(src_path)?;
         let carried = carried_bootloaders(src_path)?;
         if carried.is_empty() {
             log::warn!(
@@ -518,12 +985,34 @@ impl Component for Efi {
         }
         // An unreadable payload is an error, so search all of it for shims
         // even without a bootloader to install. Like `install`, require
-        // exactly one shim only when there is one.
+        // exactly one shim only when there is one. Whether that shim can load
+        // a bootloader once installed depends on the bootloader.
         let shims = self.find_shims(src_path.as_std_path(), false)?;
         if !available.is_empty() {
-            if let Err(e) = ensure_single_shim(shims) {
-                log::warn!("Cannot install {}: {e:#}", bootloader_names(&available));
-                available.clear();
+            match ensure_single_shim(shims) {
+                Ok(shim) => {
+                    let mut loadable = Vec::new();
+                    for bootloader in available {
+                        // A payload that cannot be read is an error, as in
+                        // `install`.
+                        match shim_load_problem(src_path, bootloader, &shim)? {
+                            Some(problem) => {
+                                log::warn!("Cannot install bootloader '{bootloader}': {problem}")
+                            }
+                            None => {
+                                // `install` reads the file tree it records
+                                // before touching the ESP, failing if it cannot.
+                                install_filetree(src_path, bootloader)?;
+                                loadable.push(bootloader);
+                            }
+                        }
+                    }
+                    available = loadable;
+                }
+                Err(e) => {
+                    log::warn!("Cannot install {}: {e:#}", bootloader_names(&available));
+                    available.clear();
+                }
             }
         }
         Ok(Some(PayloadBootloaders {
@@ -637,11 +1126,11 @@ impl Component for Efi {
         }))
     }
 
-    /// Refuses a payload without the bootloader, or without exactly one shim.
+    /// Refuses a payload without the bootloader, or without exactly one shim
+    /// that can load it once installed, or that `install` cannot record.
     fn check_payload(&self, src_root: &str, bootloader: Bootloader) -> Result<()> {
-        let src_root = Utf8Path::new(src_root);
-        self.ensure_carried(src_root, bootloader)?;
-        self.ensure_shim(src_root)
+        self.prepare_install(Utf8Path::new(src_root), bootloader)?;
+        Ok(())
     }
 
     fn install(
@@ -661,7 +1150,7 @@ impl Component for Efi {
 
         // `install` checked this before installing any component, but this
         // can be called directly too.
-        self.check_payload(src_root, bootloader)?;
+        let (ft, vendor) = self.prepare_install(Utf8Path::new(src_root), bootloader)?;
 
         // Determine the destination path for the ESP.
         // If a device is provided, find and mount its ESP partition (unmounting
@@ -686,13 +1175,10 @@ impl Component for Efi {
         let destd = &Dir::open_ambient_dir(&destpath, ambient_authority())
             .with_context(|| format!("opening dest dir {}", destpath.display()))?;
         validate_esp_fstype(destd)?;
+        ensure_numbered_short_names(destd, &destpath)?;
 
         let src_path = Utf8Path::new(src_root);
-        let efi_comps = if payload_in_usr_lib_efi(src_path)? {
-            get_efi_component_from_usr(src_path, EFILIB, Some(bootloader))?
-        } else {
-            None
-        };
+        let efi_comps = install_components(src_path, bootloader)?;
         let dest = destpath.to_str().with_context(|| {
             format!(
                 "Include invalid UTF-8 characters in dest {}",
@@ -700,39 +1186,21 @@ impl Component for Efi {
             )
         })?;
 
-        let efi_path = if let Some(efi_components) = efi_comps {
+        if let Some(efi_components) = efi_comps {
             for efi in efi_components {
                 filetree::copy_dir_with_args(&src_dir, efi.path.as_str(), dest, OPTIONS)?;
             }
-            EFILIB
         } else {
             let updates = component_updatedirname(self);
             let src = updates
                 .to_str()
                 .context("Include invalid UTF-8 characters in path")?;
             filetree::copy_dir_with_args(&src_dir, src, dest, OPTIONS)?;
-            &src.to_owned()
-        };
-
-        // Now that we have multiple bootloaders (all named grubx64.efi/grubaa64.efi
-        // due to that name being baked into the shim), we can't blindly use the key
-        // "fedora/grubx64.efi" to refer to the installed bootloader, hence we ask for
-        // any extra bootloaders to not be included in the FileTree
-        let dirs_to_skip = bootloader.dirs_to_skip();
-
-        // Get filetree from efi path
-        let ft = crate::filetree::FileTree::new_from_dir(
-            &src_dir.open_dir(efi_path)?,
-            Some(dirs_to_skip),
-        )?;
+        }
 
         if update_firmware {
             if let Some(dev) = device {
-                if let Some(vendordir) =
-                    self.get_efi_vendor(src_path.join(efi_path).as_std_path())?
-                {
-                    self.update_firmware(dev, destd, &vendordir)?
-                }
+                self.update_firmware(dev, destd, &vendor)?
             }
         }
         Ok(InstalledContent {
@@ -945,6 +1413,30 @@ impl Drop for Efi {
         log::debug!("Unmounting {:?}", self.mountpoint);
         let _ = self.unmount();
     }
+}
+
+/// Whether vfat mount `options`, as findmnt lists them, give long names
+/// numbered short names, see [`ensure_numbered_short_names`]
+fn numbered_short_names(options: &str) -> bool {
+    !options.split(',').any(|option| option == "nonumtail")
+}
+
+/// Errors when the ESP whose mount root is `esp`, at `path`, is mounted with
+/// `nonumtail`. vfat then gives a long name the short name made of its first
+/// characters while no entry has it, so copying a payload can make it another
+/// entry's name, depending on the order: CentOS's shim, for one, has
+/// `shimaa64.efi` beside `shimaa64-centos.efi`, which could take the short name
+/// `SHIMAA64.EFI`. Without `nonumtail`, such short names end in a number, such
+/// as `SHIMAA~1.EFI`, and payloads with names of that form are refused.
+fn ensure_numbered_short_names(esp: &Dir, path: &Path) -> Result<()> {
+    let fs = crate::filesystem::inspect_filesystem(esp, ".")?;
+    if !numbered_short_names(&fs.options) {
+        bail!(
+            "The ESP at {} is mounted with nonumtail, which can give a file bootupd copies the name of another; remount it without nonumtail",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn validate_esp_fstype(dir: &Dir) -> Result<()> {
@@ -1312,6 +1804,7 @@ fn carried_bootloaders(src_root: &Utf8Path) -> Result<Vec<(Bootloader, Vec<Strin
 /// image without `usr/lib/efi` whose metadata bootupd 0.4.0 or newer
 /// generated, as that names packages.
 pub(crate) fn bootloaders_in_payload(src_root: &Utf8Path) -> Result<Vec<Bootloader>> {
+    ensure_payload_within(src_root)?;
     Ok(carried_bootloaders(src_root)?
         .into_iter()
         .map(|(bootloader, _)| bootloader)
@@ -2165,6 +2658,140 @@ Boot0003* test";
         let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
         assert_eq!(payload.available, [Bootloader::Grub]);
         agrees(root)?;
+
+        // Next to systemd-boot in EFI/fedora: shim only in systemd-boot's
+        // component, which a GRUB install does not copy and updates do not
+        // accept; shim in a component of its own, with GRUB in another
+        // directory, where shim cannot load it; shim and GRUB below a vendor
+        // directory; and a shim component that also has a file where shim
+        // loads either bootloader from
+        const SDBOOT: &str = "systemd-boot/1.0-1/EFI/fedora";
+        /// Files in usr/lib/efi besides systemd-boot's, and the bootloaders
+        /// that can be installed
+        struct Layout {
+            files: &'static [(&'static str, &'static str)],
+            expected: &'static [Bootloader],
+        }
+        let layouts = [
+            Layout {
+                files: &[("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN), (SDBOOT, SHIM)],
+                expected: &[],
+            },
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/redhat", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/fedora", SHIM),
+                ],
+                expected: &[Systemd],
+            },
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/extra/fedora", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/extra/fedora", SHIM),
+                ],
+                expected: &[],
+            },
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/fedora", SHIM),
+                    ("shim/1.0-1/EFI/fedora", BOOTLOADER_BIN),
+                ],
+                expected: &[],
+            },
+            // The ESP's file system ignores case.
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/fedora", SHIM),
+                    ("shim/1.0-1/EFI/FEDORA", BOOTLOADER_BIN),
+                ],
+                expected: &[],
+            },
+        ];
+        for Layout { files, expected } in layouts {
+            let td = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(td.path()).unwrap();
+            std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+            for (dir, name) in files.iter().chain(&[(SDBOOT, BOOTLOADER_BIN)]) {
+                // Each a different file, see esp_entries
+                let path = root.join(EFILIB).join(dir).join(name);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, path.as_str())?;
+            }
+            write_update_metadata(
+                root.as_str(),
+                efi.component_update_data_name(),
+                &create_test_meta("1.0-1"),
+            )?;
+            let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+            assert_eq!(payload.available, expected, "{files:?}");
+            agrees(root)?;
+        }
+
+        // A legacy update directory that is a symbolic link
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        let updates = root.join(BOOTUPD_UPDATES_DIR);
+        let real = updates.join("EFI.real/fedora");
+        std::fs::create_dir_all(&real)?;
+        std::fs::write(real.join(SHIM), "")?;
+        std::fs::write(real.join(BOOTLOADER_BIN), "")?;
+        std::os::unix::fs::symlink("EFI.real", updates.join("EFI"))?;
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert!(payload.available.is_empty(), "{payload:?}");
+        agrees(root)?;
+
+        // A symbolic link in a copied component, even one that loops, which
+        // `install` cannot copy to the ESP
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        for (dir, name) in [
+            ("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN),
+            ("shim/1.0-1/EFI/fedora", SHIM),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(name), "")?;
+        }
+        let extra = root.join(EFILIB).join("extra/1.0-1/EFI");
+        std::fs::create_dir_all(&extra)?;
+        std::os::unix::fs::symlink("fedora", extra.join("fedora"))?;
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert!(payload.available.is_empty(), "{payload:?}");
+        agrees(root)?;
+
+        // A file that the recorded file tree would refuse
+        std::fs::remove_file(extra.join("fedora"))?;
+        std::fs::write(root.join(EFILIB).join(".btmp.leftover"), "")?;
+        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
+        assert!(payload.available.is_empty(), "{payload:?}");
+        agrees(root)?;
+
+        // A usr/lib/efi that links out of the source root, which `install`
+        // reads the file tree from, is an error, as for `install`.
+        std::fs::remove_file(root.join(EFILIB).join(".btmp.leftover"))?;
+        let outside = tempfile::tempdir()?;
+        std::fs::rename(root.join(EFILIB), outside.path().join("efi"))?;
+        std::os::unix::fs::symlink(outside.path().join("efi"), root.join(EFILIB))?;
+        // Without shim there, a check that read outside the source root
+        // first would answer differently.
+        std::fs::remove_file(outside.path().join("efi/shim/1.0-1/EFI/fedora").join(SHIM))?;
+        let err = efi.payload_bootloaders(root.as_str()).unwrap_err();
+        assert!(format!("{err:#}").contains("opening update dir"), "{err:#}");
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("opening update dir"), "{err:#}");
         Ok(())
     }
 
@@ -2821,6 +3448,639 @@ Boot0003* test";
         Ok(())
     }
 
+    /// `install` refuses a shim that it would not copy for the bootloader, or
+    /// that is not in a 'shim' component, which updates require, while a shim
+    /// component goes with every bootloader.
+    #[test]
+    fn test_install_refuses_shim_it_does_not_copy() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        for component in ["grub2/1:2.12-1", "systemd-boot/262-1"] {
+            let vendor = root.join(EFILIB).join(component).join("EFI/fedora");
+            std::fs::create_dir_all(&vendor)?;
+            std::fs::write(vendor.join(BOOTLOADER_BIN), component)?;
+        }
+        // The only shim is in systemd-boot's component, which a GRUB install
+        // does not copy.
+        let sdboot = root.join(EFILIB).join("systemd-boot/262-1/EFI/fedora");
+        std::fs::write(sdboot.join(SHIM), "shim")?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': the update payload has {SHIM} only in {EFILIB}/systemd-boot/262-1/EFI/fedora, which is not installed with it"
+            )),
+            "{err:#}"
+        );
+        let err = install_without_esp(root, Bootloader::Systemd).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'systemd': {SHIM} is in the 'systemd-boot' component, not in a 'shim' component, which updates require"
+            )),
+            "{err:#}"
+        );
+
+        // In a component of its own, shim is installed with either bootloader.
+        let shim = root.join(EFILIB).join("shim/16.1-1/EFI/fedora");
+        std::fs::create_dir_all(&shim)?;
+        std::fs::rename(sdboot.join(SHIM), shim.join(SHIM))?;
+        for bootloader in [Bootloader::Grub, Bootloader::Systemd] {
+            let err = install_without_esp(root, bootloader).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no mounted ESP"),
+                "{bootloader}: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `install` refuses a bootloader that would not land where shim loads it
+    /// from, its own directory.
+    #[test]
+    fn test_install_refuses_bootloader_shim_cannot_load() -> Result<()> {
+        // In usr/lib/efi, shim and the bootloader come from different
+        // components.
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        let shim = root.join(EFILIB).join("shim/16.1-1/EFI/fedora");
+        std::fs::create_dir_all(&shim)?;
+        std::fs::write(shim.join(SHIM), "shim")?;
+        let grub = root.join(EFILIB).join("grub2/1:2.12-1/EFI");
+        std::fs::create_dir_all(grub.join("redhat"))?;
+        std::fs::write(grub.join("redhat").join(BOOTLOADER_BIN), "grub")?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would load EFI/fedora/{BOOTLOADER_BIN}, which the 'grub2' component does not provide"
+            )),
+            "{err:#}"
+        );
+        std::fs::create_dir_all(grub.join("fedora"))?;
+        std::fs::rename(
+            grub.join("redhat").join(BOOTLOADER_BIN),
+            grub.join("fedora").join(BOOTLOADER_BIN),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+
+        // The legacy update directory
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        let updates = root.join(BOOTUPD_UPDATES_DIR).join("EFI");
+        for (vendor, binary) in [("fedora", SHIM), ("redhat", BOOTLOADER_BIN)] {
+            std::fs::create_dir_all(updates.join(vendor))?;
+            std::fs::write(updates.join(vendor).join(binary), "")?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2-efi-x64 1:2.12-1"),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would load EFI/fedora/{BOOTLOADER_BIN}, which {BOOTUPD_UPDATES_DIR}/EFI does not provide"
+            )),
+            "{err:#}"
+        );
+        std::fs::rename(
+            updates.join("redhat").join(BOOTLOADER_BIN),
+            updates.join("fedora").join(BOOTLOADER_BIN),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
+    /// `install` refuses a shim below a vendor directory, since bootupd
+    /// registers EFI/<vendor>/<shim> with the firmware.
+    #[test]
+    fn test_install_refuses_nested_shim() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        for (dir, binary) in [
+            ("shim/16.1-1/EFI/extra/fedora", SHIM),
+            ("grub2/1:2.12-1/EFI/extra/fedora", BOOTLOADER_BIN),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(binary), "")?;
+        }
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would be installed as EFI/extra/fedora/{SHIM}, not directly in a vendor directory such as EFI/fedora"
+            )),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// A payload that cannot be read is an error, not a reason why the
+    /// bootloader cannot be installed.
+    #[test]
+    fn test_shim_load_problem_read_error() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        for (dir, binary) in [
+            ("shim/16.1-1/EFI/fedora", SHIM),
+            ("grub2/1:2.12-1/EFI/fedora", BOOTLOADER_BIN),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(binary), "")?;
+        }
+        let shim = |root: &Utf8Path| root.join(EFILIB).join("shim/16.1-1/EFI/fedora").join(SHIM);
+        assert_eq!(
+            shim_load_problem(root, Bootloader::Grub, shim(root).as_std_path())?,
+            None
+        );
+        // A directory in the GRUB component that cannot be read
+        let (padded, long) = unreadable_below(root);
+        std::fs::create_dir_all(
+            root.join(EFILIB)
+                .join("grub2/1:2.12-1/EFI/fedora")
+                .join(&long),
+        )?;
+        let err = shim_load_problem(&padded, Bootloader::Grub, shim(&padded).as_std_path())
+            .expect_err("a directory that cannot be read");
+        let enametoolong = os_error_text(libc::ENAMETOOLONG);
+        assert!(format!("{err:#}").contains(&enametoolong), "{err:#}");
+        Ok(())
+    }
+
+    /// `install` refuses a payload that it cannot copy to the ESP's FAT file
+    /// system, which ignores case and trailing dots, and cannot hold symbolic
+    /// links.
+    #[test]
+    fn test_install_refuses_what_the_esp_cannot_hold() -> Result<()> {
+        enum Extra {
+            File(&'static str),
+            Symlink(&'static str),
+            /// A file of that size, without data
+            Sparse(u64),
+        }
+        struct Case {
+            /// Where the GRUB component has its binary, below usr/lib/efi
+            grub: String,
+            /// Another entry below usr/lib/efi
+            extra: Option<(String, Extra)>,
+            /// Why `install` refuses the payload, `None` if it gets to the ESP
+            refused: Option<String>,
+        }
+        let (bin, shim) = (BOOTLOADER_BIN, SHIM);
+        let (bin_upper, shim_upper) = (bin.to_ascii_uppercase(), shim.to_ascii_uppercase());
+        let grub = format!("grub2/1:2.12-1/EFI/fedora/{bin}");
+        let different = "would be the same file on the ESP, with different contents";
+        let two_names = "would be the same file on the ESP, under two names";
+        let two_dirs = "would be the same directory on the ESP, under two names";
+        let and_shims = |path: &str, what: &str| {
+            Some(format!(
+                "EFI/fedora/{bin} from the 'grub2' component and {path} from the 'shim' component {what}"
+            ))
+        };
+        let file = |path: String, contents| Some((path, Extra::File(contents)));
+        let cases = vec![
+            Case {
+                grub: grub.clone(),
+                extra: None,
+                refused: None,
+            },
+            // Another component's file where shim loads the bootloader from
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{bin}"), "not grub"),
+                refused: and_shims(&format!("EFI/fedora/{bin}"), different),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{bin_upper}"), "not grub"),
+                refused: and_shims(&format!("EFI/fedora/{bin_upper}"), two_names),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/FEDORA/{bin}"), "not grub"),
+                refused: Some(format!(
+                    "EFI/fedora from the 'grub2' component and EFI/FEDORA from the 'shim' component {two_dirs}"
+                )),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{bin}."), "not grub"),
+                refused: and_shims(&format!("EFI/fedora/{bin}."), two_names),
+            },
+            // The same file twice is copied over itself, but not under two
+            // names, which the recorded file tree would track separately.
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{bin}"), "grub"),
+                refused: None,
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{bin_upper}"), "grub"),
+                refused: and_shims(&format!("EFI/fedora/{bin_upper}"), two_names),
+            },
+            // A second loader, or shim, in the same component
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("grub2/1:2.12-1/EFI/fedora/{bin_upper}"), "other grub"),
+                refused: Some(format!(
+                    "EFI/fedora/{bin_upper} from the 'grub2' component and EFI/fedora/{bin} from the 'grub2' component {two_names}"
+                )),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/fedora/{shim_upper}"), "other shim"),
+                refused: Some(format!(
+                    "EFI/fedora/{shim_upper} from the 'shim' component and EFI/fedora/{shim} from the 'shim' component {two_names}"
+                )),
+            },
+            // A file where the vendor directory goes
+            Case {
+                grub: grub.clone(),
+                extra: file("zz-extra/1/EFI/FEDORA".into(), ""),
+                refused: Some(
+                    "EFI/fedora from the 'grub2' component and EFI/FEDORA from the 'zz-extra' component would be the same entry on the ESP, one a directory and the other a file".into(),
+                ),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: Some((
+                    "shim/16.1-1/EFI/BOOT/alias.efi".into(),
+                    Extra::Symlink("../fedora/shimx64.efi"),
+                )),
+                refused: Some(
+                    "the 'shim' component has a symbolic link at EFI/BOOT/alias.efi, which cannot be copied to the ESP".into(),
+                ),
+            },
+            // On the ESP, GRUB would land in shim's directory, but bootupd
+            // records the directory under two names.
+            Case {
+                grub: format!("grub2/1:2.12-1/EFI/FEDORA/{bin}"),
+                extra: None,
+                refused: Some(format!(
+                    "EFI/FEDORA from the 'grub2' component and EFI/fedora from the 'shim' component {two_dirs}"
+                )),
+            },
+            // GRUB only under a name that bootupd's update checks miss
+            Case {
+                grub: format!("grub2/1:2.12-1/EFI/fedora/{bin_upper}"),
+                extra: file(format!("grub2/1:2.12-1/EFI/BOOT/{bin}"), "grub"),
+                refused: Some(format!(
+                    "{shim} would load EFI/fedora/{bin}, which the 'grub2' component provides only as EFI/fedora/{bin_upper}, a name bootupd's update checks do not recognize"
+                )),
+            },
+            // Names that the ESP cannot hold, or bootupd does not record
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/fedora/help:debug.txt".into(), ""),
+                refused: Some(
+                    "the 'shim' component has EFI/fedora/help:debug.txt, a name the ESP's FAT file system cannot hold".into(),
+                ),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/fedora/help-debug.txt".into(), ""),
+                refused: None,
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/fedora/notes.txt ".into(), ""),
+                refused: Some(
+                    "the 'shim' component has EFI/fedora/notes.txt , a name the ESP's FAT file system cannot hold".into(),
+                ),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/fedora/release notes.txt".into(), ""),
+                refused: None,
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/fedora/.btmp.x".into(), ""),
+                refused: Some(
+                    "the 'shim' component has EFI/fedora/.btmp.x, a name bootupd reserves for temporary files".into(),
+                ),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("shim/16.1-1/EFI/.BTMP.fedora/notes.txt".into(), ""),
+                refused: Some(
+                    "the 'shim' component has EFI/.BTMP.fedora, a name bootupd reserves for temporary files".into(),
+                ),
+            },
+            // A name like the short name vfat makes up for a long one
+            Case {
+                grub: grub.clone(),
+                extra: file("zz-extra/1/EFI/fedora/RELEAS~1".into(), ""),
+                refused: Some(
+                    "the 'zz-extra' component has EFI/fedora/RELEAS~1, a name the ESP's FAT file system may give another entry as its short name".into(),
+                ),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("grub2/1:2.12-1/EFI/fedora/release-notes/README".into(), ""),
+                refused: None,
+            },
+            // A short name keeps one byte for each character, in the code page.
+            Case {
+                grub: grub.clone(),
+                extra: file("zz-extra/1/EFI/fedora/LONGFÉ~1".into(), ""),
+                refused: Some(
+                    "the 'zz-extra' component has EFI/fedora/LONGFÉ~1, a name the ESP's FAT file system may give another entry as its short name".into(),
+                ),
+            },
+            // vfat drops trailing dots when it looks a name up.
+            Case {
+                grub: grub.clone(),
+                extra: file("zz-extra/1/EFI/fedora/RELEAS~1..".into(), ""),
+                refused: Some(
+                    "the 'zz-extra' component has EFI/fedora/RELEAS~1.., a name the ESP's FAT file system may give another entry as its short name".into(),
+                ),
+            },
+            // apply_diff stages an update of a directory below EFI under the
+            // temporary prefix and its name.
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/{}/notes.txt", "x".repeat(250)), ""),
+                refused: Some(format!(
+                    "the 'shim' component has EFI/{}, a name too long for bootupd to stage when it updates it",
+                    "x".repeat(250)
+                )),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(format!("shim/16.1-1/EFI/{}/notes.txt", "x".repeat(249)), ""),
+                refused: None,
+            },
+            Case {
+                grub: grub.clone(),
+                extra: Some((
+                    "shim/16.1-1/EFI/fedora/big.img".into(),
+                    Extra::Sparse(u64::from(u32::MAX) + 1),
+                )),
+                refused: Some(
+                    "the 'shim' component has EFI/fedora/big.img, a file too large for the ESP's FAT file system".into(),
+                ),
+            },
+            // Files that bootupd would record without copying them
+            Case {
+                grub: grub.clone(),
+                extra: file("notes.txt".into(), ""),
+                refused: Some(format!(
+                    "{EFILIB}/notes.txt is not in a component's EFI directory, so bootupd would record it without copying it"
+                )),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file("grub2/1:2.12-1/README".into(), ""),
+                refused: Some(format!(
+                    "{EFILIB}/grub2/1:2.12-1/README is not in a component's EFI directory, so bootupd would record it without copying it"
+                )),
+            },
+            Case {
+                grub: grub.clone(),
+                extra: file(".btmp.leftover".into(), ""),
+                refused: Some(format!(
+                    "{EFILIB}/.btmp.leftover has a name bootupd reserves for temporary files"
+                )),
+            },
+            // A directory that bootupd would copy without recording it
+            Case {
+                grub: grub.clone(),
+                extra: file("grub2/1:2.12-1/EFI/fedora/systemd-boot/helper.efi".into(), ""),
+                refused: Some(
+                    "the 'grub2' component has EFI/fedora/systemd-boot, named like another bootloader's component, which bootupd would copy but not record".into(),
+                ),
+            },
+        ];
+        for case in cases {
+            let td = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+            std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+            write_update_metadata(
+                root.as_str(),
+                PathBuf::from("EFI.json"),
+                &create_test_meta("grub2 1:2.12-1"),
+            )?;
+            let efilib = root.join(EFILIB);
+            let shim_path = efilib.join("shim/16.1-1/EFI/fedora").join(shim);
+            for (path, contents) in [(shim_path, "shim"), (efilib.join(&case.grub), "grub")] {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(path, contents)?;
+            }
+            if let Some((path, extra)) = &case.extra {
+                let path = efilib.join(path);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                match extra {
+                    Extra::File(contents) => std::fs::write(&path, contents)?,
+                    Extra::Symlink(target) => std::os::unix::fs::symlink(target, &path)?,
+                    Extra::Sparse(len) => std::fs::File::create(&path)?.set_len(*len)?,
+                }
+            }
+            let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+            let err = format!("{err:#}");
+            match &case.refused {
+                None => assert!(err.contains("no mounted ESP"), "{err}"),
+                Some(refused) => assert!(
+                    err.ends_with(&format!("Cannot install bootloader 'grub': {refused}")),
+                    "{err}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_same_contents() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let write = |name: &str, data: &[u8]| -> Result<PathBuf> {
+            let path = td.path().join(name);
+            std::fs::write(&path, data)?;
+            Ok(path)
+        };
+        // Longer than the blocks it compares
+        let block = 64 * 1024;
+        let mut data = vec![7u8; 2 * block + 5];
+        let a = write("a", &data)?;
+        assert!(same_contents(&a, &write("b", &data)?)?);
+        // A difference after the first block, and in length
+        data[block + 3] = 8;
+        assert!(!same_contents(&a, &write("c", &data)?)?);
+        assert!(!same_contents(&a, &write("d", &data[..data.len() - 1])?)?);
+        assert!(same_contents(&write("e", b"")?, &write("f", b"")?)?);
+        let err = same_contents(&a, &td.path().join("missing")).unwrap_err();
+        assert!(err.to_string().starts_with("Reading "), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_numbered_short_names() {
+        // As findmnt lists the options of a default mount
+        let options = "rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=winnt,errors=remount-ro";
+        assert!(numbered_short_names(options));
+        assert!(numbered_short_names("rw,relatime,numtail"));
+        assert!(!numbered_short_names(&format!("{options},nonumtail")));
+        assert!(!numbered_short_names("nonumtail,rw"));
+    }
+
+    /// `install` reads the payload within the source root, and the file tree
+    /// it records before it touches the ESP, so a `usr/lib/efi` that links
+    /// out of the source root fails before anything reads there.
+    #[test]
+    fn test_install_reads_its_file_tree_first() -> Result<()> {
+        let payload = |dir: &Utf8Path| -> Result<()> {
+            for (sub, binary) in [
+                ("shim/16.1-1/EFI/fedora", SHIM),
+                ("grub2/1:2.12-1/EFI/fedora", BOOTLOADER_BIN),
+            ] {
+                std::fs::create_dir_all(dir.join(sub))?;
+                std::fs::write(dir.join(sub).join(binary), binary)?;
+            }
+            Ok(())
+        };
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        let efilib = root.join(EFILIB);
+        // A link within the image
+        payload(&root.join("usr/lib/efi.real"))?;
+        std::os::unix::fs::symlink("efi.real", &efilib)?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        // A link out of it
+        let outside = tempfile::tempdir()?;
+        let outside = Utf8Path::from_path(outside.path()).expect("UTF-8");
+        payload(outside)?;
+        // Without shim there, a check that read outside the source root
+        // first would fail differently.
+        std::fs::remove_file(outside.join("shim/16.1-1/EFI/fedora").join(SHIM))?;
+        std::fs::remove_file(&efilib)?;
+        std::os::unix::fs::symlink(outside, &efilib)?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("opening update dir {EFILIB}")),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// `install` refuses a file in the legacy update directory that the file
+    /// tree would record under another path, since it drops the first three
+    /// parts of a path whose third part is EFI.
+    #[test]
+    fn test_install_refuses_legacy_path_recorded_elsewhere() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        let updates = root.join(BOOTUPD_UPDATES_DIR).join("EFI");
+        for path in [
+            format!("fedora/{SHIM}"),
+            format!("fedora/{BOOTLOADER_BIN}"),
+            "tools/1/EFI/helper.efi".into(),
+        ] {
+            let path = updates.join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(&path, path.as_str())?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2-efi-x64 1:2.12-1"),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {BOOTUPD_UPDATES_DIR}/EFI has EFI/tools/1/EFI/helper.efi, which bootupd would record as EFI/helper.efi"
+            )),
+            "{err:#}"
+        );
+        // Under another name, the directory is copied and recorded as it is.
+        std::fs::rename(
+            updates.join("tools/1/EFI"),
+            updates.join("tools/1/efi-tools"),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
+    /// The firmware's boot entry uses the vendor directory of the shim that
+    /// the checks found, not one looked up again after copying.
+    #[test]
+    fn test_prepare_install_returns_the_shim_vendor() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        for (dir, binary) in [
+            ("shim/16.1-1/EFI/fedora", SHIM),
+            ("grub2/1:2.12-1/EFI/fedora", BOOTLOADER_BIN),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(binary), binary)?;
+        }
+        // Where the lookup after copying looked first, from usr/lib/efi
+        std::fs::create_dir_all(root.join(EFILIB).join(EFILIB))?;
+        let (_, vendor) = Efi::default().prepare_install(root, Bootloader::Grub)?;
+        assert_eq!(vendor, "fedora");
+        Ok(())
+    }
+
+    /// `install` refuses a legacy update directory that is a symbolic link,
+    /// which `cp -r` would copy as such.
+    #[test]
+    fn test_install_refuses_symlinked_legacy_directory() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        let updates = root.join(BOOTUPD_UPDATES_DIR);
+        let real = updates.join("EFI.real/fedora");
+        std::fs::create_dir_all(&real)?;
+        std::fs::write(real.join(SHIM), "")?;
+        std::fs::write(real.join(BOOTLOADER_BIN), "")?;
+        std::os::unix::fs::symlink("EFI.real", updates.join("EFI"))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2-efi-x64 1:2.12-1"),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {BOOTUPD_UPDATES_DIR}/EFI is a symbolic link, which cannot be copied to the ESP"
+            )),
+            "{err:#}"
+        );
+        // A directory gets past the payload checks.
+        std::fs::remove_file(updates.join("EFI"))?;
+        std::fs::rename(updates.join("EFI.real"), updates.join("EFI"))?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
     /// The shim check before the ESP fails on a payload directory that cannot
     /// be read, while the vendor lookups after it keep skipping such
     /// directories, as in 0.4.0.
@@ -2836,7 +4096,7 @@ Boot0003* test";
         std::fs::create_dir_all(root.join(EFILIB).join(&long))?;
         let efi = Efi::default();
         let err = efi
-            .ensure_shim(&padded)
+            .ensure_shim(&padded, Bootloader::Grub)
             .expect_err("an unreadable directory could hide a shim");
         let enametoolong = os_error_text(libc::ENAMETOOLONG);
         assert!(format!("{err:#}").contains(&enametoolong), "{err:#}");
