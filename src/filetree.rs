@@ -50,6 +50,27 @@ use std::os::unix::io::AsRawFd;
     target_arch = "riscv64"
 ))]
 pub(crate) const TMP_PREFIX: &str = ".btmp.";
+
+/// The name by which the ESP's FAT file system finds `path`: ignoring ASCII
+/// case, and trailing dots, as Linux's vfat does.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
+pub(crate) fn fat_key(path: &std::path::Path) -> Vec<u8> {
+    let mut key = Vec::new();
+    for (i, part) in path.iter().enumerate() {
+        if i > 0 {
+            key.push(b'/');
+        }
+        let bytes = part.as_encoded_bytes();
+        let end = bytes.iter().rposition(|b| *b != b'.').map_or(0, |i| i + 1);
+        key.extend(bytes[..end].iter().map(u8::to_ascii_lowercase));
+    }
+    key
+}
+
 // This module doesn't handle modes right now, because
 // we're only targeting FAT filesystems for UEFI.
 // In FAT there are no unix permission bits, usually
