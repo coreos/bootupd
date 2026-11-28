@@ -47,7 +47,13 @@ deciding if an update is required.
 An update payload must carry the components the system boots from, such as the bootloader.
 Where the installed content includes shim, the payload must carry it too.
 `bootupctl update` refuses a payload which does not, since applying it would remove those
-files from the ESP. When `bootupctl backend install` installs the EFI component, it also checks
+files from the ESP. It also refuses a payload that, with the installed files, names a directory
+directly below `EFI` two ways, differing only in case or trailing dots, or that names any entry two
+ways itself, also through a short name that FAT makes up for a long name: the ESP's FAT file system
+treats such names as one, but bootupd would apply them as two. Nor does it replace a directory on
+the ESP with a file, which it cannot stage. Adopting an ESP refuses a payload that names an entry
+two ways itself. Updates and adoption, like `install`, refuse an ESP mounted with `nonumtail`, see
+below. When `bootupctl backend install` installs the EFI component, it also checks
 the EFI update payload before installing any component. The payload must carry the bootloader to
 install: in `usr/lib/efi`, exactly one version
 of the bootloader's component must contain a file with the name shim loads, e.g.
