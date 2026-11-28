@@ -71,6 +71,18 @@ pub(crate) fn fat_key(path: &std::path::Path) -> Vec<u8> {
     key
 }
 
+/// Whether `name` starts with [`TMP_PREFIX`], in any case, since the ESP's
+/// FAT file system ignores case.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
+pub(crate) fn is_tmp_name(name: &std::ffi::OsStr) -> bool {
+    let (name, prefix) = (name.as_encoded_bytes(), TMP_PREFIX.as_bytes());
+    name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 // This module doesn't handle modes right now, because
 // we're only targeting FAT filesystems for UEFI.
 // In FAT there are no unix permission bits, usually
@@ -188,7 +200,7 @@ impl FileTree {
         for entry in dir.entries_utf8()? {
             let entry = entry?;
             let name = entry.file_name().context("Getting file name")?;
-            if name.starts_with(TMP_PREFIX) {
+            if is_tmp_name(std::ffi::OsStr::new(&name)) {
                 bail!("File {} contains our temporary prefix!", name);
             }
             if dirs_to_skip.contains(&name.as_str()) {
@@ -225,12 +237,32 @@ impl FileTree {
         let mut children = BTreeMap::new();
         let dirs_to_skip = dirs_to_skip.unwrap_or([].into());
 
-        for (k, mut v) in Self::unsorted_from_dir(dir, &dirs_to_skip)?.drain() {
-            let src = Utf8Path::new(&k);
-            let k_path = get_dest_efi_path(src);
-
+        // Sorted, so that copies of one file in several components resolve
+        // the same way every time
+        let mut entries = Self::unsorted_from_dir(dir, &dirs_to_skip)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, mut v) in entries {
+            let k_path = get_dest_efi_path(Utf8Path::new(&k)).to_string();
             v.source = Some(k);
-            children.insert(k_path.to_string(), v);
+            match children.entry(k_path) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(v);
+                }
+                std::collections::btree_map::Entry::Occupied(first) => {
+                    // Copied one over another, so they must be the same file.
+                    let first_meta: &FileMetadata = first.get();
+                    if (first_meta.size, &first_meta.sha512) != (v.size, &v.sha512) {
+                        bail!(
+                            "{} and {} would both be installed as {}, with different contents",
+                            first_meta.source.as_deref().unwrap_or_default(),
+                            v.source.as_deref().unwrap_or_default(),
+                            first.key()
+                        );
+                    }
+                }
+            }
         }
 
         Ok(Self { children })
@@ -462,6 +494,45 @@ pub(crate) fn apply_diff(
     };
     let opts = opts.unwrap_or(&default_opts);
     cleanup_tmp(destdir).context("cleaning up temporary files")?;
+    // The temporary names this diff stages under. cleanup_tmp removed any
+    // spelled as we spell them, but another spelling of one is the same name
+    // on the ESP's FAT file system, which staging would reuse rather than
+    // create. Other entries are not in the way, whatever their names.
+    let mut staging = HashSet::new();
+    let staged = diff.changes.iter().chain(diff.additions.iter());
+    for path in staged.map(|path| get_dest_efi_path(Utf8Path::new(path))) {
+        staging.insert(fat_key(std::path::Path::new(&get_first_dir(&path)?.1)));
+    }
+    if !opts.skip_removals {
+        for path in diff.removals.iter().map(Utf8Path::new) {
+            let (first_dir, first_dir_tmp) = get_first_dir(path)?;
+            if first_dir != path {
+                staging.insert(fat_key(std::path::Path::new(&first_dir_tmp)));
+            }
+        }
+    }
+    for entry in destdir.entries()? {
+        let name = entry?.file_name();
+        if staging.contains(&fat_key(std::path::Path::new(&name))) {
+            anyhow::bail!(
+                "{} has the name of a temporary entry that bootupd needs to apply these changes",
+                name.to_string_lossy()
+            );
+        }
+    }
+    // Staging cannot replace a directory with a file, and fails only after it
+    // has removed files directly below destdir. The file trees miss
+    // directories that removals left behind, and on the ESP's FAT file system
+    // a file's name can find a directory through its short name.
+    for path in diff.changes.iter().chain(diff.additions.iter()) {
+        let path = get_dest_efi_path(Utf8Path::new(path));
+        let meta = destdir
+            .symlink_metadata_optional(path.as_std_path())
+            .with_context(|| format!("checking for {path}"))?;
+        if meta.is_some_and(|meta| meta.is_dir()) {
+            anyhow::bail!("{path} is a directory, which these changes would replace with a file");
+        }
+    }
 
     let mut updates = HashMap::new();
     // Handle removals in temp dir, or remove directly if file not in dir
@@ -559,6 +630,117 @@ pub(crate) fn apply_diff(
 #[cfg(test)]
 mod tests {
     use cap_std::ambient_authority;
+
+    /// Copies of one file in several components are recorded once; different
+    /// files at one destination are refused, since the copy would keep one of
+    /// them, depending on the order.
+    #[test]
+    fn test_new_from_dir_one_file_per_destination() -> anyhow::Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path();
+        for (component, contents) in [("grub2", "same"), ("shim", "same")] {
+            let dir = root.join(component).join("1/EFI/fedora");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("notes.txt"), contents)?;
+        }
+        let dir = cap_std::fs::Dir::open_ambient_dir(root, ambient_authority())?;
+        let tree = FileTree::new_from_dir(&dir, None)?;
+        let notes = &tree.children["fedora/notes.txt"];
+        assert_eq!(
+            notes.source.as_deref(),
+            Some("grub2/1/EFI/fedora/notes.txt")
+        );
+        std::fs::write(root.join("shim/1/EFI/fedora/notes.txt"), "other")?;
+        let err = FileTree::new_from_dir(&dir, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "grub2/1/EFI/fedora/notes.txt and shim/1/EFI/fedora/notes.txt would both be installed as fedora/notes.txt, with different contents"
+        );
+        Ok(())
+    }
+
+    /// The file tree refuses bootupd's temporary prefix in any case.
+    #[test]
+    fn test_new_from_dir_refuses_tmp_names() -> anyhow::Result<()> {
+        let td = tempfile::tempdir()?;
+        std::fs::create_dir_all(td.path().join(".BTMP.tools"))?;
+        std::fs::write(td.path().join(".BTMP.tools/note.txt"), "")?;
+        let dir = cap_std::fs::Dir::open_ambient_dir(td.path(), ambient_authority())?;
+        let err = FileTree::new_from_dir(&dir, None).unwrap_err();
+        assert!(err.to_string().contains("temporary prefix"), "{err}");
+        Ok(())
+    }
+
+    /// `apply_diff` refuses to stage into a directory that only differs from
+    /// its temporary name in case, which it would reuse on the ESP, and leaves
+    /// alone other names that look like temporary ones.
+    #[test]
+    fn test_apply_diff_refuses_tmp_name_in_another_case() -> anyhow::Result<()> {
+        let td = tempfile::tempdir()?;
+        let (src, dst) = (td.path().join("src"), td.path().join("dst"));
+        std::fs::create_dir_all(src.join("fedora"))?;
+        std::fs::write(src.join("fedora/new.efi"), "new")?;
+        std::fs::create_dir_all(dst.join(".BTMP.fedora"))?;
+        let srcd = cap_std::fs::Dir::open_ambient_dir(&src, ambient_authority())?;
+        let dstd = cap_std::fs::Dir::open_ambient_dir(&dst, ambient_authority())?;
+        let diff = FileTreeDiff {
+            additions: ["fedora/new.efi".to_string()].into(),
+            removals: Default::default(),
+            changes: Default::default(),
+        };
+        let opts = ApplyUpdateOptions {
+            skip_sync: true,
+            ..Default::default()
+        };
+        let err = apply_diff(&srcd, &dstd, &diff, Some(&opts)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            ".BTMP.fedora has the name of a temporary entry that bootupd needs to apply these changes"
+        );
+        assert!(!dst.join("fedora").exists());
+        // Another such name is not in the way, and stays as it is.
+        std::fs::rename(dst.join(".BTMP.fedora"), dst.join(".BTMP.tools"))?;
+        std::fs::write(dst.join(".BTMP.tools/note.txt"), "kept")?;
+        apply_diff(&srcd, &dstd, &diff, Some(&opts))?;
+        assert_eq!(std::fs::read_to_string(dst.join("fedora/new.efi"))?, "new");
+        assert_eq!(
+            std::fs::read_to_string(dst.join(".BTMP.tools/note.txt"))?,
+            "kept"
+        );
+        Ok(())
+    }
+    /// A directory that an earlier update emptied stays, but is not in the
+    /// file tree, so only apply_diff can refuse to replace it with a file.
+    #[test]
+    fn test_apply_diff_refuses_file_over_directory() -> anyhow::Result<()> {
+        let td = tempfile::tempdir()?;
+        let (src, dst) = (td.path().join("src"), td.path().join("dst"));
+        std::fs::create_dir_all(src.join("fedora"))?;
+        std::fs::write(src.join("fedora/assets"), "now a file")?;
+        std::fs::create_dir_all(dst.join("fedora/assets"))?;
+        std::fs::write(dst.join("obsolete.txt"), "obsolete")?;
+        let srcd = cap_std::fs::Dir::open_ambient_dir(&src, ambient_authority())?;
+        let dstd = cap_std::fs::Dir::open_ambient_dir(&dst, ambient_authority())?;
+        let diff = FileTreeDiff {
+            additions: ["fedora/assets".to_string()].into(),
+            removals: ["obsolete.txt".to_string()].into(),
+            changes: Default::default(),
+        };
+        let opts = ApplyUpdateOptions {
+            skip_sync: true,
+            ..Default::default()
+        };
+        let err = apply_diff(&srcd, &dstd, &diff, Some(&opts)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "fedora/assets is a directory, which these changes would replace with a file"
+        );
+        // Nothing was removed or staged.
+        assert!(dst.join("obsolete.txt").exists());
+        assert!(dst.join("fedora/assets").is_dir());
+        assert!(!dst.join(".btmp.fedora").exists());
+        Ok(())
+    }
     use cap_std::fs::{DirBuilder, DirBuilderExt, Permissions, PermissionsExt};
 
     use super::*;
