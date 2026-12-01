@@ -24,14 +24,17 @@ This guide requires:
  * `cargo` (suggested: latest stable toolchain from [rustup][rustup])
  * `cargo-release` (suggested: `cargo install -f cargo-release`)
  * `cargo vendor-filterer` (suggested: `cargo install -f cargo-vendor-filterer`)
+ * Fedora packaging tools (suggested: `sudo dnf group install fedora-packager`)
+ * Member of the [packager](https://accounts.fedoraproject.org/group/packager/) and [coreos-sig](https://accounts.fedoraproject.org/group/coreos-sig/) FAS groups
  * Write access to this GitHub project
 
 ## Release checklist
 
 - Prepare local branch+commit
+  - [ ] Clone this repository locally (not a fork)
   - [ ] `git checkout -b release`
-  - [ ] Bump the version number in `Cargo.toml` and `bootupd.spec`.  Usually you just want to bump the patch.
-  - [ ] Run `cargo build` to ensure `Cargo.lock` would be updated
+  - [ ] Bump the version number in `Cargo.toml` and `bootupd.spec`. Usually you just want to bump the patch.
+  - [ ] Run `cargo build` to ensure `Cargo.lock` gets updated
   - [ ] Commit changes `git commit -a -m 'Release x.y.z'`; include some useful brief changelog.
 
 - Prepare the release
@@ -39,56 +42,75 @@ This guide requires:
 
 - Validate that `origin` points to the canonical upstream repository and not your fork:
   `git remote show origin` should not be `github.com/$yourusername/$project` but should
-  be under the organization ownership.  The remote `yourname` should be for your fork.
+  be under the organization ownership. The remote `yourname` should be for your fork.
 
-- open and merge a PR for this release:
+- Open and merge a PR for this release:
   - [ ] `git push --set-upstream origin release`
-  - [ ] open a web browser and create a PR for the branch above
-  - [ ] make sure the resulting PR contains the commit
-  - [ ] in the PR body, write a short changelog with relevant changes since last release
-  - [ ] get the PR reviewed, approved and merged
+  - [ ] Open a web browser and create a PR for the branch above
+  - [ ] Make sure the resulting PR contains the commit
+  - [ ] In the PR body, write a short changelog with relevant changes since last release
+  - [ ] Get the PR reviewed, approved and merged
 
-- publish the artifacts (tag and crate):
+- Publish the artifacts (tag and crate):
   - [ ] `git fetch origin && git checkout ${RELEASE_COMMIT}`
-  - [ ] verify `Cargo.toml` has the expected version
-  - [ ] `git-evtag sign v${RELEASE_VER}`
+  - [ ] Verify `Cargo.toml` has the expected version
+  - [ ] If any changes were made since the original release commit (i.e. during review),
+        run `./ci/prepare-release.sh` again to re-generate the crate and vendor archive
+  - [ ] `git-evtag sign v${RELEASE_VER}` - you'll need the previously mentioned GPG setup for this step
   - [ ] `git push --tags origin v${RELEASE_VER}`
-  - [ ] **Automated:** `crates-release.yml` publishes to crates.io via trusted publishing
+  - [ ] **Automated:** `crates-release.yml` publishes to [crates.io](https://crates.io/crates/bootupd) via trusted publishing
 
-- publish this release on GitHub:
-  - [ ] find the new tag in the [GitHub tag list](https://github.com/coreos/bootupd/tags), click the triple dots menu, and create a release for it
-  - [ ] write a short changelog with `git shortlog $last_tag..` (i.e. re-use the PR content). See previous releases for format, for example [`v0.2.25`](https://hackmd.io/@hhei/SkYe0AtMye)
-  - [ ] upload `target/${PROJECT}-${RELEASE_VER}-vendor.tar.zstd`
-  - [ ] record digests of local artifacts:
-    - `sha256sum target/package/${PROJECT}-${RELEASE_VER}.crate`
-    - `sha256sum target/${PROJECT}-${RELEASE_VER}-vendor.tar.zstd`
-  - [ ] publish release
+- Publish this release on GitHub:
+  - [ ] Find the new tag in the [GitHub tag list](https://github.com/coreos/bootupd/tags), click the triple dots menu, and create a release for it
+  - [ ] For the release title, follow the convention of previous releases
+  - [ ] For the release body, just use GitHub's auto release note generation ("Generate release notes").
+        Optionally, remove entries that aren't user-facing e.g. CI changes.
+  - [ ] Upload `target/bootupd-${RELEASE_VER}-vendor.tar.zstd` and `target/package/tmp-crate/bootupd-${RELEASE_VER}.crate`
+  - [ ] Record digests of local artifacts and compare against the uploaded versions:
+    - `sha256sum target/package/tmp-crate/bootupd-${RELEASE_VER}.crate`
+    - `sha256sum target/bootupd-${RELEASE_VER}-vendor.tar.zstd`
+  - [ ] Publish the release
 
-- clean up:
+- Clean up:
   - [ ] `git push origin :release`
   - [ ] `cargo clean`
   - [ ] `git checkout main`
 
-- Fedora packaging:
-  - [ ] update the `rust-bootupd` spec file in [Fedora](https://src.fedoraproject.org/rpms/rust-bootupd)
-    - bump the `Version`
-    - remove any patches obsoleted by the new release
-  - [ ] run `spectool -g -S rust-bootupd.spec`
-  - [ ] run `kinit your_fas_account@FEDORAPROJECT.ORG`
-  - [ ] run `fedpkg new-sources <crate-name> <vendor-tarball-name>`
-  - [ ] PR the changes in [Fedora](https://src.fedoraproject.org/rpms/rust-bootupd)
-  - [ ] once the PR merges to rawhide, merge rawhide into the other relevant branches (e.g. f35) then push those, for example:
+- Fedora packaging ([Fedora dist-git package](https://src.fedoraproject.org/rpms/rust-bootupd), [upstream packaging guide](https://docs.fedoraproject.org/en-US/package-maintainers/Package_Maintenance_Guide)):
+  - [ ] Clone the upstream dist-git repo using `fedpkg clone rust-bootupd fedora-rust-bootupd`,
+        or update an existing dir using `fedpkg pull`.
+  - [ ] Add your fork as a remote (or create one if it doesn't exist): `fedpkg fork`
+    - You may need to [setup a token](https://src.fedoraproject.org/settings#nav-api-tab) and run `fedpkg set-distgit-token`
+  - [ ] `git checkout origin/rawhide && git checkout -b rawhide-${RELEASE_VER}`
+  - [ ] Update the `rust-bootupd` spec file
+    - Bump the `Version`
+    - Remove any patches obsoleted by the new release
+  - [ ] Set `FAS=your_fas_account`, which should match the remote setup by `fedpkg fork`
+  - [ ] Run `spectool -g -S rust-bootupd.spec`
+  - [ ] Run `kinit ${FAS}@FEDORAPROJECT.ORG`
+  - [ ] Run `fedpkg new-sources bootupd-${RELEASE_VER}.crate bootupd-${RELEASE_VER}-vendor.tar.zstd`
+  - [ ] `git commit -a -m "Release ${RELEASE_VER}"`
+  - [ ] Do some local verifications:
+    - [ ] Double-check the diff for the latest commit looks correct: `git diff HEAD^!`
+    - [ ] Lint: `fedpkg lint`
+    - [ ] Local build: `fedpkg local`
+    - [ ] Local source RPM: `fedpkg srpm`
+  - [ ] Push to a new branch on your fork: `git push --set-upstream "${FAS}" "rawhide-${RELEASE_VER}"`
+  - [ ] Open a PR with the changes against the `rawhide` branch [upstream](https://src.fedoraproject.org/rpms/rust-bootupd) (not to your fork)
+  - [ ] once the PR merges, merge `rawhide` into the other relevant branches (e.g. `f45`) then push those, for example:
+
     ```bash
     git checkout rawhide
     git pull --ff-only
-    git checkout f35
+    git branch f45 origin/f45 # if the branch doesn't exist
+    git checkout f45
     git merge --ff-only rawhide
-    git push origin f35
+    git push origin f45
     ```
-  - [ ] on each of those branches run `fedpkg build`
-  - [ ] once the builds have finished, submit them to [bodhi](https://bodhi.fedoraproject.org/updates/new), filling in:
-    - `rust-bootupd` for `Packages`
-    - selecting the build(s) that just completed, except for the rawhide one (which gets submitted automatically)
+
+  - [ ] on each of those branches (and rawhide) run `fedpkg build`
+  - [ ] once the builds have finished, submit them to [bodhi](https://bodhi.fedoraproject.org/updates/new) (except for rawhide, which gets submitted automatically), filling in:
+    - selecting the build(s) that just completed
     - writing brief release notes like "New upstream release; see release notes at `link to GitHub release`"
     - leave `Update name` blank
     - `Type`, `Severity` and `Suggestion` can be left as `unspecified` unless it is a security release. In that case select `security` with the appropriate severity.
