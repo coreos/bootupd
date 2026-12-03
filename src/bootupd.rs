@@ -398,7 +398,21 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
             // No devices specified: install once with auto-detection (None).
             vec![None]
         } else if component.component_type() == ComponentType::Efi {
-            efi_install_targets(devices)
+            let targets = efi_install_targets(devices);
+            // So that an ESP mounted at the destination is used only for
+            // itself, if it is one of these
+            #[cfg(efi_arch)]
+            if let Some(efi) = component.as_any().downcast_ref::<crate::efi::Efi>() {
+                efi.set_install_esps(
+                    targets
+                        .iter()
+                        .flatten()
+                        .filter_map(|dev| dev.find_partition_of_esp().ok())
+                        .cloned()
+                        .collect(),
+                );
+            }
+            targets
         } else {
             devices.iter().map(|dev| Some(dev)).collect()
         };
