@@ -312,6 +312,33 @@ impl FileTree {
             changes,
         })
     }
+
+    /// Create the diff that makes `dir`, which may hold any version of this
+    /// tree, hold this one: the files of this tree that `dir` lacks or has
+    /// with other content, and `removed`, the files that an update drops.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))]
+    pub(crate) fn sync_diff_to(
+        &self,
+        dir: &Dir,
+        removed: &HashSet<String>,
+    ) -> Result<FileTreeDiff> {
+        let mut diff = self.relative_diff_to(dir)?;
+        // relative_diff_to() lists the files that `dir` lacks as removals, by
+        // their path in `dir`; additions are by their source path.
+        diff.additions = std::mem::take(&mut diff.removals)
+            .into_iter()
+            .map(|path| {
+                let source = self.children.get(&path).and_then(|f| f.source.clone());
+                source.unwrap_or(path)
+            })
+            .collect();
+        diff.removals = removed.clone();
+        Ok(diff)
+    }
 }
 
 // Recursively remove all files/dirs in the directory that start with our TMP_PREFIX
@@ -605,6 +632,71 @@ mod tests {
         };
         test_one_apply(a, b, None).context("testing apply (with removals)")?;
         test_one_apply(a, b, Some(&skip_removals)).context("testing apply (skipping removals)")?;
+        Ok(())
+    }
+
+    /// An ESP with an older, partial copy of the installed tree ends up with
+    /// the update, keeping files that aren't part of it.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))]
+    #[test]
+    fn test_sync_diff_to() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let write = |dir: &str, files: &[(&str, &str)]| -> Result<Dir> {
+            for (path, content) in files {
+                let path = td.path().join(dir).join(path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, content)?;
+            }
+            Ok(Dir::open_ambient_dir(
+                td.path().join(dir),
+                ambient_authority(),
+            )?)
+        };
+        let installed = write(
+            "installed",
+            &[("fedora/shimx64.efi", "v2"), ("fedora/old.efi", "v2")],
+        )?;
+        let update = write(
+            "update",
+            &[
+                ("fedora/shimx64.efi", "v3"),
+                ("fedora/grubx64.efi", "v3"),
+                ("BOOT/BOOTX64.EFI", "v3"),
+            ],
+        )?;
+        let esp = write(
+            "esp",
+            &[
+                ("fedora/shimx64.efi", "v1"),
+                ("fedora/old.efi", "v1"),
+                ("other/keep.efi", "other"),
+            ],
+        )?;
+        let installedf = FileTree::new_from_dir(&installed, None)?;
+        let updatef = FileTree::new_from_dir(&update, None)?;
+        let removed = installedf.diff(&updatef)?.removals;
+        let diff = updatef.sync_diff_to(&esp, &removed)?;
+        apply_diff(&update, &esp, &diff, None)?;
+        assert_eq!(updatef.relative_diff_to(&esp)?.count(), 0);
+        assert!(!esp.exists("fedora/old.efi"));
+        assert_eq!(esp.read_to_string("other/keep.efi")?, "other");
+
+        // A payload from usr/lib/efi, where each file comes from a package's
+        // directory
+        let usr = write("usr", &[("grub2/2.12/EFI/fedora/new.efi", "v3")])?;
+        let mut meta = FileMetadata::new_from_path(&usr, "grub2/2.12/EFI/fedora/new.efi")?;
+        meta.source = Some("grub2/2.12/EFI/fedora/new.efi".into());
+        let usrf = FileTree {
+            children: [("fedora/new.efi".to_string(), meta)].into(),
+        };
+        let diff = usrf.sync_diff_to(&esp, &HashSet::new())?;
+        apply_diff(&usr, &esp, &diff, None)?;
+        assert_eq!(esp.read_to_string("fedora/new.efi")?, "v3");
+        assert!(!esp.exists("grub2"));
         Ok(())
     }
 
