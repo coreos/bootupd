@@ -119,6 +119,13 @@ jobs:
           sudo losetup -D "${device}"
           sudo rm -f myimage.raw
 
+      # install writes GRUB's static configs to each ESP in its per-device loop
+      - name: Install onto two ESPs
+        if: ${{ matrix.grubcc == 0 }}
+        run: |
+          set -xeuo pipefail
+          sudo ./scripts/test-multi-esp-install.sh "$IMG_NAME" "$OS_ID"
+
       - name: bootc install to filesystem
         run: |
           set -xeuo pipefail
