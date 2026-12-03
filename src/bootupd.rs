@@ -367,6 +367,29 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
 
     let mut state = SavedState::default();
     let mut installed_efi_vendor = None;
+    let sysroot = &Dir::open_ambient_dir(&opts.dest_root, ambient_authority())?;
+
+    // GRUB's static configs: those in /boot now, and the EFI ones below on
+    // every ESP that the EFI component is installed to, so that GRUB finds
+    // them whichever disk the system boots from.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64",
+        target_arch = "riscv64"
+    ))]
+    let static_configs = match configs.enabled_with_uuid() {
+        Some(uuid) if bootloader == Bootloader::Grub => {
+            state.static_configs = Some(get_static_config_meta()?);
+            Some(crate::grubconfigs::install(
+                sysroot,
+                Some(&source_root_dir),
+                uuid,
+            )?)
+        }
+        // No static configs, or not GRUB
+        _ => None,
+    };
 
     for &component in components.iter() {
         // Determine which devices to install to. For EFI, filter to only
@@ -416,58 +439,34 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
                     installed_efi_vendor = Some(vendor);
                 }
             }
+            #[cfg(efi_arch)]
+            if let (Some(static_configs), Some(efi)) = (
+                &static_configs,
+                component.as_any().downcast_ref::<crate::efi::Efi>(),
+            ) {
+                let vendor = installed_efi_vendor
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("EFI vendor not found to install static grub config"))?;
+                let esp = efi.get_esp_mountpoint();
+                let esp = esp.as_ref().ok_or_else(|| {
+                    anyhow!("Mounted ESP not found to install static grub config")
+                })?;
+                let efidir = Dir::open_ambient_dir(esp.join("EFI"), ambient_authority())
+                    .context("Opening mounted ESP's EFI dir")?;
+                static_configs.install_efi(&efidir, vendor)?;
+            }
         }
     }
-    let sysroot = &Dir::open_ambient_dir(&opts.dest_root, ambient_authority())?;
-
+    // Components such as BIOS may have written to /boot since the configs
     #[cfg(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "powerpc64",
         target_arch = "riscv64"
     ))]
-    if bootloader == Bootloader::Grub {
-        match configs.enabled_with_uuid() {
-            Some(uuid) => {
-                let meta = get_static_config_meta()?;
-                state.static_configs = Some(meta);
-
-                let mut esp_dir = None;
-
-                #[cfg(efi_arch)]
-                {
-                    for c in &target_components {
-                        use crate::efi::Efi;
-
-                        if let Some(efi) = c.as_any().downcast_ref::<Efi>() {
-                            let mounted_esp_path = efi.get_esp_mountpoint();
-                            let mounted_esp_path = mounted_esp_path.as_ref().ok_or_else(|| {
-                                anyhow!("Mounted ESP not found to install static grub config")
-                            })?;
-
-                            esp_dir = Some(
-                                Dir::open_ambient_dir(mounted_esp_path, ambient_authority())
-                                    .context("Opening mounted ESP dir")?,
-                            );
-
-                            break;
-                        }
-                    }
-                }
-
-                crate::grubconfigs::install(
-                    sysroot,
-                    Some(&source_root_dir),
-                    installed_efi_vendor.as_deref(),
-                    uuid,
-                    esp_dir.as_ref(),
-                )?;
-            }
-            // On other architectures, assume that there's nothing to do.
-            None => {}
-        }
+    if let Some(static_configs) = &static_configs {
+        static_configs.sync_boot()?;
     }
-
     // Unmount the ESP, etc.
     drop(target_components);
 

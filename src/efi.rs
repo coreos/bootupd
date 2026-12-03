@@ -539,7 +539,7 @@ impl Component for Efi {
                 .context("Failed to backup GRUB config")?;
         }
 
-        grubconfigs::install(&sysroot, None, Some(&vendor), true, Some(&efidir))?;
+        grubconfigs::install(&sysroot, None, true)?.install_efi(dest_efi_dir, &vendor)?;
         // Synchronize the filesystem containing /boot/efi/EFI/{vendor} to disk.
         fsfreeze_thaw_cycle(efidir.reopen_as_ownedfd()?)?;
 
