@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,6 +107,9 @@ pub(crate) struct Efi {
     mountpoint: RefCell<Option<PathBuf>>,
     /// Guard for ESP mounted at a temporary location
     tempmount_guard: RefCell<Option<TempMount>>,
+    /// Whether this install has updated the firmware's boot entries yet, see
+    /// [`Efi::update_firmware`]
+    updated_firmware: Cell<bool>,
 }
 
 /// Mount flags shared by all ESP mounts: non-executable, no setuid.
@@ -261,8 +264,12 @@ impl Efi {
         // gets its firmware updated individually.
         let esp_part_num = device.get_esp_partition_number()?;
 
-        // clear all the boot entries that match the target name
-        clear_efi_target(&product_name)?;
+        // Clear the boot entries that match the target name before the first
+        // ESP's entry only, so that each ESP keeps an entry of its own and the
+        // firmware can boot from another disk when one fails.
+        if !self.updated_firmware.replace(true) {
+            clear_efi_target(&product_name)?;
+        }
         let device_path = device.path();
         create_efi_boot_entry(&device_path, esp_part_num.trim(), &loader, &product_name)
     }
