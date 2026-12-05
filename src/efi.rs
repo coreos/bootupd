@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +21,6 @@ use cap_std_ext::dirext::CapStdExtDirExt;
 use fn_error_context::context;
 use os_release::OsRelease;
 use rustix::mount::MountFlags;
-use rustix::path::Arg;
 use rustix::{fd::AsFd, fd::BorrowedFd, fs::StatVfsMountFlags};
 use walkdir::WalkDir;
 
@@ -107,6 +107,21 @@ pub(crate) struct Efi {
     mountpoint: RefCell<Option<PathBuf>>,
     /// Guard for ESP mounted at a temporary location
     tempmount_guard: RefCell<Option<TempMount>>,
+    /// Whether this install has updated the firmware's boot entries yet, see
+    /// [`Efi::update_firmware`]
+    updated_firmware: Cell<bool>,
+    /// The ESPs that [`Component::install`] installs to, one call each, see
+    /// [`Efi::set_install_esps`]
+    install_esps: RefCell<Vec<Device>>,
+    /// Whether the ESP mounted now was mounted on its own because another of
+    /// the ESPs being written to is mounted under the root, see
+    /// [`MountedEsp::Other`]
+    beside_mounted_esp: Cell<bool>,
+    /// Whether [`Efi::mount_esp_device`] said it uses an ESP that is none of
+    /// those it writes to
+    told_other_esp: Cell<bool>,
+    /// The device path of the ESP that `mountpoint` is used for, if known
+    mounted_for: RefCell<Option<String>>,
 }
 
 /// Mount flags shared by all ESP mounts: non-executable, no setuid.
@@ -119,6 +134,183 @@ const ESP_MOUNT_DATA: &std::ffi::CStr = c"fmask=0177,dmask=0077";
 /// Mount the ESP from the provided device into a temporary directory.
 pub(crate) fn mount_esp(device: &str) -> Result<TempMount> {
     TempMount::mount_dev(device, "vfat", ESP_MOUNT_FLAGS, Some(ESP_MOUNT_DATA))
+}
+
+/// Whether the filesystem on the block device `mnt_dev` is the ESP `esp`:
+/// the same device, an array holding it, such as an md RAID1 array of ESP
+/// partitions, or a partition of such an array. An ESP that can't be checked,
+/// because its device or sysfs can't be inspected, counts as matching, so that
+/// it is never mounted on its own: the ESP mounted for it is used, as before.
+/// `sys` is the root of sysfs, if it could be opened.
+fn is_esp_on(sys: Option<&Dir>, mnt_dev: u64, esp: &Device) -> bool {
+    use rustix::fs::FileType;
+    let path = esp.path();
+    let dev = match rustix::fs::stat(path.as_str()) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice => st.st_rdev,
+        Ok(_) => {
+            log::debug!("{path} is not a block device");
+            return true;
+        }
+        Err(e) => {
+            log::debug!("Inspecting {path}: {e}");
+            return true;
+        }
+    };
+    if dev == mnt_dev {
+        return true;
+    }
+    let Some(sys) = sys else {
+        return true;
+    };
+    is_held_by(sys, dev, mnt_dev).unwrap_or_else(|e| {
+        log::debug!("Looking up the holders of {path}: {e:#}");
+        true
+    })
+}
+
+/// Reads a block device's numbers from the `dev` file at `path` in sysfs.
+fn read_dev_numbers(sys: &Dir, path: &str) -> Result<u64> {
+    let numbers = sys.read_to_string(path)?;
+    let (maj, min) = numbers
+        .trim()
+        .split_once(':')
+        .with_context(|| format!("Parsing {path}: {numbers:?}"))?;
+    Ok(rustix::fs::makedev(maj.parse()?, min.parse()?))
+}
+
+/// The sysfs directory of the block device `dev`.
+fn sys_block_dir(dev: u64) -> String {
+    format!(
+        "dev/block/{}:{}",
+        rustix::fs::major(dev),
+        rustix::fs::minor(dev)
+    )
+}
+
+/// Whether the block device `dev` is held by `by`, or by the device that `by`
+/// is a partition of, directly or through other holders, as listed in `sys`,
+/// the root of sysfs.
+fn is_held_by(sys: &Dir, dev: u64, by: u64) -> Result<bool> {
+    let by_dir = sys_block_dir(by);
+    let by_parent = if sys.try_exists(format!("{by_dir}/partition"))? {
+        Some(read_dev_numbers(sys, &format!("{by_dir}/../dev"))?)
+    } else {
+        None
+    };
+    let mut todo = vec![dev];
+    let mut seen = HashSet::new();
+    while let Some(dev) = todo.pop() {
+        if !seen.insert(dev) {
+            continue;
+        }
+        let Some(holders) = sys.open_dir_optional(format!("{}/holders", sys_block_dir(dev)))?
+        else {
+            continue;
+        };
+        for entry in holders.entries()? {
+            let name = entry?.file_name();
+            let name = name
+                .to_str()
+                .with_context(|| format!("Invalid holder name {name:?}"))?;
+            let holder = read_dev_numbers(sys, &format!("class/block/{name}/dev"))?;
+            if holder == by || Some(holder) == by_parent {
+                return Ok(true);
+            }
+            todo.push(holder);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the ESP mounted at `esp` holds a file of `tree`, outside
+/// `EFI/BOOT`, which other systems' loaders use too. Only names are compared,
+/// so another system's files under the same vendor directory count as well,
+/// which is fine as the ESPs looked at are those on the root's disks.
+pub(crate) fn holds_any_of(tree: &filetree::FileTree, esp: &Path) -> Result<bool> {
+    let esp = Dir::open_ambient_dir(esp, ambient_authority())
+        .with_context(|| format!("Opening {}", esp.display()))?;
+    let Some(efidir) = esp.open_dir_optional("EFI")? else {
+        return Ok(false);
+    };
+    for name in tree.children.keys() {
+        if !name.starts_with("BOOT/") && efidir.try_exists(name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Logs `message` as a warning, once per process for `key`.
+fn warn_once(key: &str, message: &str) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(key.to_string()) {
+        log::warn!("{message}");
+    }
+}
+
+/// What to do with an ESP, see [`choose_esp`].
+#[derive(Debug, PartialEq)]
+enum EspChoice {
+    /// Write to it, mounted here.
+    Use(PathBuf),
+    /// Leave it, for this reason.
+    Skip(String),
+}
+
+/// What to do with an ESP that was mounted, or failed to be (`mounted`). One
+/// mounted on its own beside another of the ESPs being written to (`beside`,
+/// see [`MountedEsp::Other`]) is skipped if it can't be mounted, or if
+/// `installed` says it holds nothing bootupd installed: bootupd used to write
+/// to the mounted ESP in its place. Any other mount failure is an error.
+fn choose_esp(
+    beside: bool,
+    mounted: Result<PathBuf>,
+    installed: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<EspChoice> {
+    if !beside {
+        return mounted.map(EspChoice::Use);
+    }
+    Ok(match mounted.map(|path| (installed(&path), path)) {
+        Ok((Ok(true), path)) => EspChoice::Use(path),
+        Ok((Ok(false), _)) => EspChoice::Skip("it holds nothing bootupd installed".to_string()),
+        Ok((Err(e), _)) | Err(e) => EspChoice::Skip(format!("{e:#}")),
+    })
+}
+
+/// What the ESP mounted under the root is to `esp`, one of the ESPs being
+/// written to, see [`MountedEsp::of`].
+#[derive(Debug, PartialEq)]
+enum MountedEsp {
+    /// It is `esp`.
+    This,
+    /// It is another of the ESPs being written to, so `esp` gets mounted on
+    /// its own.
+    Other,
+    /// It is none of them: the system uses an ESP elsewhere, which stays the
+    /// one written to, as before.
+    Elsewhere,
+}
+
+impl MountedEsp {
+    /// What the mounted ESP is to `esp`, one of `esps`, the ESPs being written
+    /// to, given which of them it is (`is_esp_on`). If `esp` is a RAID member,
+    /// it counts as the mounted ESP too, so that it is never mounted on its
+    /// own, bypassing its array, even when it has dropped out of it: the ESP
+    /// mounted for it is used, as before.
+    fn of(esp: &Device, esps: &[Device], is_esp_on: impl Fn(&Device) -> bool) -> Self {
+        if esp.fstype.as_deref() == Some("linux_raid_member") || is_esp_on(esp) {
+            Self::This
+        } else if esps
+            .iter()
+            .any(|other| other.path() != esp.path() && is_esp_on(other))
+        {
+            Self::Other
+        } else {
+            Self::Elsewhere
+        }
+    }
 }
 
 impl Efi {
@@ -162,31 +354,73 @@ impl Efi {
         // Only borrow mutably if we found a mount point
         log::debug!("Reusing existing mount point {mnt:?}");
         *self.mountpoint.borrow_mut() = Some(mnt.clone());
+        *self.mounted_for.borrow_mut() = None;
+        self.beside_mounted_esp.set(false);
         Ok(Some(mnt))
     }
 
-    /// Mount the passed esp_device, return mount point
+    /// Sets the ESPs that [`Component::install`] is about to install to, one
+    /// call each, so that it can tell whether an ESP mounted under the target
+    /// root is one of them, see [`Efi::mount_esp_device`].
+    pub(crate) fn set_install_esps(&self, esps: Vec<Device>) {
+        *self.install_esps.borrow_mut() = esps;
+    }
+
+    /// Mount the ESP `esp`, one of `esps`, the ESPs being written to, and
+    /// return its mountpoint. An ESP mounted at one of the common mountpoints
+    /// under `root` is used instead, unless it is another of `esps`, see
+    /// [`MountedEsp`].
     #[context("Mounting ESP device at {}", root.display())]
-    pub(crate) fn mount_esp_device(&self, root: &Path, esp_device: &Path) -> Result<PathBuf> {
-        match self.search_common_esp_mountpoints(root)? {
+    pub(crate) fn mount_esp_device(
+        &self,
+        root: &Path,
+        esp: &Device,
+        esps: &[Device],
+    ) -> Result<PathBuf> {
+        self.beside_mounted_esp.set(false);
+        let mounted = match self.search_common_esp_mountpoints(root)? {
+            Some(mnt) => {
+                let mnt_dev = rustix::fs::stat(&mnt)
+                    .with_context(|| format!("Inspecting {mnt:?}"))?
+                    .st_dev;
+                let sys = Dir::open_ambient_dir("/sys", ambient_authority())
+                    .inspect_err(|e| log::debug!("Opening /sys: {e}"))
+                    .ok();
+                match MountedEsp::of(esp, esps, |esp| is_esp_on(sys.as_ref(), mnt_dev, esp)) {
+                    MountedEsp::This => Some(mnt),
+                    MountedEsp::Other => {
+                        log::debug!("{mnt:?} is another ESP than {}", esp.path());
+                        self.beside_mounted_esp.set(true);
+                        None
+                    }
+                    MountedEsp::Elsewhere => {
+                        if !self.told_other_esp.replace(true) {
+                            log::info!(
+                                "Using the ESP mounted at {mnt:?}, which is none of the ESPs found, for all of them"
+                            );
+                        }
+                        Some(mnt)
+                    }
+                }
+            }
+            None => None,
+        };
+        match mounted {
             Some(mnt) => {
                 log::debug!("Mounted at {:?}", mnt);
                 *self.mountpoint.borrow_mut() = Some(mnt.clone());
+                *self.mounted_for.borrow_mut() = Some(esp.path());
                 Ok(mnt)
             }
             None => {
                 // If the ESP isn't already mounted at /boot, /boot/efi mount it at a temporary point
                 // This is so that we don't shadow existing files in the above directories
-                let esp_mount = mount_esp(
-                    esp_device
-                        .as_str()
-                        .context("Converting esp_device path to str")?,
-                )
-                .context("Creating temp ESP mount")?;
+                let esp_mount = mount_esp(&esp.path()).context("Creating temp ESP mount")?;
 
                 let mnt_path = esp_mount.dir.path().to_path_buf();
                 *self.mountpoint.borrow_mut() = Some(mnt_path.clone());
                 *self.tempmount_guard.borrow_mut() = Some(esp_mount);
+                *self.mounted_for.borrow_mut() = Some(esp.path());
 
                 Ok(mnt_path)
             }
@@ -198,20 +432,54 @@ impl Efi {
         self.mountpoint.borrow()
     }
 
-    /// Checks if we have already mounted the ESP
-    /// If not, checks if the ESP is mounted at common mountpoints, i.e. /boot, /boot/efi
-    /// Else, mounts the ESP at a temp path
+    /// Returns where `esp`, one of `esps`, is mounted already, if it is, and
+    /// otherwise mounts it, after dropping a mount for another ESP, see
+    /// [`Efi::mount_esp_device`].
     #[context("Ensuring mounted ESP")]
-    pub(crate) fn ensure_mounted_esp(&self, root: &Path, esp_device: &Path) -> Result<PathBuf> {
-        if let Some(mountpoint) = self.mountpoint.borrow().as_deref() {
-            return Ok(mountpoint.to_owned());
+    pub(crate) fn ensure_mounted_esp(
+        &self,
+        root: &Path,
+        esp: &Device,
+        esps: &[Device],
+    ) -> Result<PathBuf> {
+        let mountpoint = self.mountpoint.borrow().clone();
+        if let Some(mountpoint) = mountpoint {
+            if self.mounted_for.borrow().as_deref() == Some(esp.path().as_str()) {
+                return Ok(mountpoint);
+            }
+            self.unmount()?;
         }
-        let destdir = if let Some(destdir) = self.get_mounted_esp(Path::new(root))? {
-            destdir
-        } else {
-            self.mount_esp_device(root, esp_device)?
+        self.mount_esp_device(root, esp, esps)
+    }
+
+    /// Mounts `esp`, one of `esps`, to update or check what bootupd installed
+    /// there, see [`Efi::ensure_mounted_esp`]. Returns `None`, after a warning,
+    /// for an ESP that is mounted on its own beside another of `esps` mounted
+    /// under `root` (see [`MountedEsp::Other`]) if it can't be mounted or
+    /// `installed` says it holds nothing bootupd installed: bootupd used to
+    /// write to the mounted ESP instead, so it may never have written to this.
+    pub(crate) fn mount_installed_esp(
+        &self,
+        root: &Path,
+        esp: &Device,
+        esps: &[Device],
+        installed: impl FnOnce(&Path) -> Result<bool>,
+    ) -> Result<Option<PathBuf>> {
+        let mounted = self.ensure_mounted_esp(root, esp, esps);
+        let why = match choose_esp(self.beside_mounted_esp.get(), mounted, installed)? {
+            EspChoice::Use(path) => return Ok(Some(path)),
+            EspChoice::Skip(why) => why,
         };
-        Ok(destdir)
+        warn_once(
+            &format!("skip {}", esp.path()),
+            &format!(
+                "Skipping ESP {}: {why}. So far, bootupd wrote to the ESP mounted under {} in its place.",
+                esp.path(),
+                root.display()
+            ),
+        );
+        self.unmount()?;
+        Ok(None)
     }
 
     pub(crate) fn unmount(&self) -> Result<()> {
@@ -221,6 +489,8 @@ impl Efi {
         }
 
         *self.mountpoint.borrow_mut() = None;
+        *self.mounted_for.borrow_mut() = None;
+        self.beside_mounted_esp.set(false);
 
         Ok(())
     }
@@ -261,8 +531,12 @@ impl Efi {
         // gets its firmware updated individually.
         let esp_part_num = device.get_esp_partition_number()?;
 
-        // clear all the boot entries that match the target name
-        clear_efi_target(&product_name)?;
+        // Clear the boot entries that match the target name before the first
+        // ESP's entry only, so that each ESP keeps an entry of its own and the
+        // firmware can boot from another disk when one fails.
+        if !self.updated_firmware.replace(true) {
+            clear_efi_target(&product_name)?;
+        }
         let device_path = device.path();
         create_efi_boot_entry(&device_path, esp_part_num.trim(), &loader, &product_name)
     }
@@ -532,7 +806,7 @@ impl Component for Efi {
                 .context("Failed to backup GRUB config")?;
         }
 
-        grubconfigs::install(&sysroot, None, Some(&vendor), true, Some(&efidir))?;
+        grubconfigs::install(&sysroot, None, true)?.install_efi(dest_efi_dir, &vendor)?;
         // Synchronize the filesystem containing /boot/efi/EFI/{vendor} to disk.
         fsfreeze_thaw_cycle(efidir.reopen_as_ownedfd()?)?;
 
@@ -559,11 +833,16 @@ impl Component for Efi {
             .context("reading update dir")?;
 
         let esp_devices = esp_devices.unwrap_or_default();
-        for esp in esp_devices {
-            let destpath =
-                &self.ensure_mounted_esp(rootcxt.path.as_ref(), Path::new(&esp.path()))?;
+        for esp in esp_devices.iter() {
+            let Some(destpath) =
+                self.mount_installed_esp(rootcxt.path.as_ref(), esp, &esp_devices, |esp| {
+                    holds_any_of(&updatef, esp)
+                })?
+            else {
+                continue;
+            };
 
-            let efidir = Dir::open_ambient_dir(&destpath.join("EFI"), ambient_authority())
+            let efidir = Dir::open_ambient_dir(destpath.join("EFI"), ambient_authority())
                 .context("opening EFI dir")?;
             validate_esp_fstype(&efidir)?;
 
@@ -626,7 +905,8 @@ impl Component for Efi {
 
         // Determine the destination path for the ESP.
         // If a device is provided, find and mount its ESP partition (unmounting
-        // any previously mounted ESP first to target the correct device).
+        // any previously mounted ESP first to target the correct device), or
+        // use an ESP mounted under the destination, see mount_esp_device().
         // If no device is provided, fall back to an already-mounted ESP.
         let destpath = if let Some(dev) = device {
             // Unmount any previously mounted ESP to ensure we install to the
@@ -634,10 +914,32 @@ impl Component for Efi {
             // each device has its own ESP.
             self.unmount()?;
 
-            let esp_device = dev
+            let esp = dev
                 .find_partition_of_esp()
                 .with_context(|| format!("Failed to find ESP device on {}", dev.path()))?;
-            self.mount_esp_device(Path::new(dest_root), Path::new(&esp_device.path()))?
+            // Without the ESPs of the other devices, an ESP mounted under the
+            // destination is used, as before.
+            let esps = match self.install_esps.borrow().as_slice() {
+                [] => vec![esp.clone()],
+                esps => esps.to_vec(),
+            };
+            let mounted = self.mount_esp_device(Path::new(dest_root), esp, &esps);
+            // install fills the ESP, so it needn't hold anything yet
+            match choose_esp(self.beside_mounted_esp.get(), mounted, |_| Ok(true))? {
+                EspChoice::Use(destpath) => destpath,
+                // As before, install to the mounted ESP in its place
+                EspChoice::Skip(why) => {
+                    warn_once(
+                        &format!("install {}", esp.path()),
+                        &format!(
+                            "Installing to the ESP mounted under {dest_root} in place of {}: {why}",
+                            esp.path()
+                        ),
+                    );
+                    self.get_mounted_esp(Path::new(dest_root))?
+                        .ok_or_else(|| anyhow::anyhow!("No ESP mounted under {dest_root}"))?
+                }
+            }
         } else if let Some(destdir) = self.get_mounted_esp(Path::new(dest_root))? {
             destdir
         } else {
@@ -743,14 +1045,28 @@ impl Component for Efi {
             anyhow::bail!("Failed to find all esp devices");
         };
 
-        for esp in esp_devices {
-            let destpath =
-                &self.ensure_mounted_esp(rootcxt.path.as_ref(), Path::new(&esp.path()))?;
-            let destdir = Dir::open_ambient_dir(&destpath.join("EFI"), ambient_authority())
+        for esp in esp_devices.iter() {
+            let Some(destpath) =
+                self.mount_installed_esp(rootcxt.path.as_ref(), esp, &esp_devices, |esp| {
+                    holds_any_of(currentf, esp)
+                })?
+            else {
+                continue;
+            };
+            let destdir = Dir::open_ambient_dir(destpath.join("EFI"), ambient_authority())
                 .context("opening EFI dir")?;
             validate_esp_fstype(&destdir)?;
-            log::trace!("applying diff: {}", &diff);
-            filetree::apply_diff(&updated, &destdir, &diff, None)
+            // bootupd used to write to the mounted ESP in this one's place, so
+            // it may hold an older version: bring all of it up to date.
+            let synced;
+            let diff = if self.beside_mounted_esp.get() {
+                synced = updatef.sync_diff_to(&destdir, &diff.removals)?;
+                &synced
+            } else {
+                &diff
+            };
+            log::trace!("applying diff: {}", diff);
+            filetree::apply_diff(&updated, &destdir, diff, None)
                 .context("applying filesystem changes")?;
 
             // Do the sync before unmount
@@ -846,9 +1162,15 @@ impl Component for Efi {
         let mut errs = Vec::new();
         let esp_devices = esp_devices.unwrap_or_default();
         for esp in esp_devices.iter() {
-            let destpath = &self.ensure_mounted_esp(Path::new("/"), Path::new(&esp.path()))?;
+            let Some(destpath) =
+                self.mount_installed_esp(Path::new("/"), esp, &esp_devices, |esp| {
+                    holds_any_of(currentf, esp)
+                })?
+            else {
+                continue;
+            };
 
-            let efidir = Dir::open_ambient_dir(&destpath.join("EFI"), ambient_authority())
+            let efidir = Dir::open_ambient_dir(destpath.join("EFI"), ambient_authority())
                 .with_context(|| format!("opening EFI dir {}", destpath.display()))?;
             let diff = currentf.relative_diff_to(&efidir)?;
 
@@ -1915,6 +2237,211 @@ Boot0003* test";
             std::fs::write(vendor.join(binary), "")?;
         }
         assert_eq!(bootloaders_in_payload(root)?, [Grub]);
+        Ok(())
+    }
+
+    /// A sysfs layout with relative symlinks like the real one: sda1 and sdb1
+    /// in md127, which is in dm-0 and has a partition md127p1, and sdc1 with
+    /// no holders.
+    fn fake_sysfs() -> Result<cap_std_ext::cap_tempfile::TempDir> {
+        let sys = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+        let devices = [
+            ("sda", "8:0", None),
+            ("sdb", "8:16", None),
+            ("sdc", "8:32", None),
+            ("sda/sda1", "8:1", Some("md127")),
+            ("sdb/sdb1", "8:17", Some("md127")),
+            ("sdc/sdc1", "8:33", None),
+            ("md127", "9:127", Some("dm-0")),
+            ("md127/md127p1", "259:5", None),
+            ("dm-0", "253:0", None),
+        ];
+        sys.create_dir_all("dev/block")?;
+        sys.create_dir_all("class/block")?;
+        for (path, dev, holder) in devices {
+            let dir = format!("devices/virtual/block/{path}");
+            sys.create_dir_all(format!("{dir}/holders"))?;
+            sys.write(format!("{dir}/dev"), format!("{dev}\n"))?;
+            if path.contains('/') {
+                sys.write(format!("{dir}/partition"), "1\n")?;
+            }
+            if let Some(holder) = holder {
+                let up = "../".repeat(dir.split('/').count() + 1);
+                sys.symlink(
+                    format!("{up}devices/virtual/block/{holder}"),
+                    format!("{dir}/holders/{holder}"),
+                )?;
+            }
+            let name = path.rsplit('/').next().unwrap();
+            sys.symlink(format!("../../{dir}"), format!("dev/block/{dev}"))?;
+            sys.symlink(format!("../../{dir}"), format!("class/block/{name}"))?;
+        }
+        Ok(sys)
+    }
+
+    #[test]
+    fn test_is_held_by() -> Result<()> {
+        use rustix::fs::makedev;
+        let sys = fake_sysfs()?;
+        let sda1 = makedev(8, 1);
+        let md127 = makedev(9, 127);
+        assert!(is_held_by(&sys, sda1, md127)?);
+        assert!(is_held_by(&sys, makedev(8, 17), md127)?);
+        // A partition of the array that holds sda1
+        assert!(is_held_by(&sys, sda1, makedev(259, 5))?);
+        // Through md127
+        assert!(is_held_by(&sys, sda1, makedev(253, 0))?);
+        assert!(!is_held_by(&sys, md127, sda1)?);
+        // No holders
+        assert!(!is_held_by(&sys, makedev(8, 33), md127)?);
+        Ok(())
+    }
+
+    fn esp_device(name: &str, fstype: &str) -> Device {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "path": format!("/dev/{name}"),
+            "size": 1,
+            "fstype": fstype,
+        }))
+        .unwrap()
+    }
+
+    /// Each layout from what the mounted ESP is.
+    #[test]
+    fn test_mounted_esp_of() {
+        let esps = |names: &[&str]| -> Vec<Device> {
+            names.iter().map(|n| esp_device(n, "vfat")).collect()
+        };
+        let of = |esp: &str, written: &[&str], mounted: &[&str]| {
+            MountedEsp::of(&esp_device(esp, "vfat"), &esps(written), |esp| {
+                mounted.contains(&esp.name.as_str())
+            })
+        };
+        // A member that dropped out of an md RAID1 array of ESPs, which no
+        // longer holds it
+        let member = esp_device("sdb1", "linux_raid_member");
+        let members = [esp_device("sda1", "linux_raid_member"), member.clone()];
+        assert_eq!(
+            MountedEsp::of(&member, &members, |esp| esp.name == "sda1"),
+            MountedEsp::This
+        );
+        // Beside such a member, an ESP that isn't the mounted one
+        let sdc1 = esp_device("sdc1", "vfat");
+        assert_eq!(
+            MountedEsp::of(&sdc1, &[member, sdc1.clone()], |_| false),
+            MountedEsp::Elsewhere
+        );
+        // An ESP on each disk, the first mounted
+        assert_eq!(of("sda1", &["sda1", "sdb1"], &["sda1"]), MountedEsp::This);
+        assert_eq!(of("sdb1", &["sda1", "sdb1"], &["sda1"]), MountedEsp::Other);
+        // An md RAID1 array of both ESPs mounted
+        let raid = &["sda1", "sdb1"];
+        assert_eq!(of("sda1", raid, raid), MountedEsp::This);
+        assert_eq!(of("sdb1", raid, raid), MountedEsp::This);
+        // An ESP mounted from a disk that isn't behind the root
+        assert_eq!(of("sdb1", &["sdb1"], &[]), MountedEsp::Elsewhere);
+        assert_eq!(of("sdb1", &["sdb1", "sdc1"], &[]), MountedEsp::Elsewhere);
+        // Without the other ESPs, install uses the mount, as before
+        assert_eq!(of("sdb1", &["sdb1"], &["sda1"]), MountedEsp::Elsewhere);
+    }
+
+    /// A device that can't be inspected is never mounted on its own.
+    #[test]
+    fn test_is_esp_on_fallbacks() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let dev = rustix::fs::stat(td.path())?.st_dev;
+        std::fs::write(td.path().join("file"), "")?;
+        let at = |path: &Path, fstype: &str| {
+            let mut esp = esp_device("x", fstype);
+            esp.path = Some(path.to_str().unwrap().into());
+            esp
+        };
+        assert!(is_esp_on(None, dev, &at(&td.path().join("file"), "vfat")));
+        assert!(is_esp_on(
+            None,
+            dev,
+            &at(&td.path().join("missing"), "vfat")
+        ));
+        assert!(is_esp_on(None, dev, &at(Path::new("/dev/null"), "vfat")));
+        Ok(())
+    }
+
+    /// An ESP mounted on its own beside the mounted one is skipped when it
+    /// can't be mounted or holds nothing bootupd installed; any other mount
+    /// failure stays an error.
+    #[test]
+    fn test_choose_esp() {
+        use EspChoice::{Skip, Use};
+        let esp = || Ok(PathBuf::from("/esp"));
+        let failed = || Err(anyhow::anyhow!("EPERM"));
+        let unreadable = |_: &Path| -> Result<bool> { anyhow::bail!("unreadable") };
+        assert!(choose_esp(false, failed(), |_| Ok(true)).is_err());
+        assert_eq!(
+            choose_esp(false, esp(), |_| Ok(false)).unwrap(),
+            Use("/esp".into())
+        );
+        assert_eq!(
+            choose_esp(true, esp(), |_| Ok(true)).unwrap(),
+            Use("/esp".into())
+        );
+        assert_eq!(
+            choose_esp(true, esp(), |_| Ok(false)).unwrap(),
+            Skip("it holds nothing bootupd installed".into())
+        );
+        assert_eq!(
+            choose_esp(true, failed(), |_| Ok(true)).unwrap(),
+            Skip("EPERM".into())
+        );
+        assert_eq!(
+            choose_esp(true, esp(), unreadable).unwrap(),
+            Skip("unreadable".into())
+        );
+    }
+
+    /// A mount is reused only for the ESP it is used for.
+    #[test]
+    fn test_ensure_mounted_esp_only_reuses_its_own() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mnt = root.path().join("mnt");
+        let a = esp_device("bootupd-test-esp-a", "vfat");
+        let b = esp_device("bootupd-test-esp-b", "vfat");
+        let esps = [a.clone(), b.clone()];
+        let efi = Efi::default();
+        *efi.mountpoint.borrow_mut() = Some(mnt.clone());
+        *efi.mounted_for.borrow_mut() = Some(a.path());
+        assert_eq!(efi.ensure_mounted_esp(root.path(), &a, &esps)?, mnt);
+        // For another ESP, the mount is dropped, and that ESP mounted, which
+        // fails here as it doesn't exist.
+        assert!(efi.ensure_mounted_esp(root.path(), &b, &esps).is_err());
+        assert!(efi.get_esp_mountpoint().is_none());
+        Ok(())
+    }
+
+    /// Only files outside EFI/BOOT show that bootupd installed to an ESP.
+    #[test]
+    fn test_holds_any_of() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let esp = td.path();
+        std::fs::write(esp.join("file"), "x")?;
+        let meta = filetree::FileMetadata::new_from_path(
+            &Dir::open_ambient_dir(esp, ambient_authority())?,
+            "file",
+        )?;
+        let installed = filetree::FileTree {
+            children: ["fedora/shimx64.efi", "BOOT/BOOTX64.EFI"]
+                .into_iter()
+                .map(|name| (name.to_string(), meta.clone()))
+                .collect(),
+        };
+        // No EFI directory
+        assert!(!holds_any_of(&installed, esp)?);
+        std::fs::create_dir_all(esp.join("EFI/BOOT"))?;
+        std::fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), "other")?;
+        assert!(!holds_any_of(&installed, esp)?);
+        std::fs::create_dir_all(esp.join("EFI/fedora"))?;
+        std::fs::write(esp.join("EFI/fedora/shimx64.efi"), "old")?;
+        assert!(holds_any_of(&installed, esp)?);
         Ok(())
     }
 

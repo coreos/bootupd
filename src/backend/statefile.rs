@@ -159,11 +159,15 @@ impl SavedState {
                     // all the ESPs and making sure they're all the same...
                     let esp = device.find_first_colocated_esp()?;
 
-                    // According to BLS, the ESP should be mounted at /boot or /boot/efi
-                    // which the following method already checks
-                    let mounted = efi
-                        .ensure_mounted_esp(root_path, Path::new(&esp.path()))
-                        .context("Mounting ESP")?;
+                    // According to BLS, the ESP should be mounted at /boot or /boot/efi.
+                    // As before, read the file from an ESP mounted there, whichever it
+                    // is, since update_state() writes to it.
+                    let mounted = match efi.get_mounted_esp(root_path)? {
+                        Some(mounted) => mounted,
+                        None => efi
+                            .mount_esp_device(root_path, &esp, std::slice::from_ref(&esp))
+                            .context("Mounting ESP")?,
+                    };
 
                     let dir = Dir::open_ambient_dir(&mounted, ambient_authority())?;
 
@@ -267,12 +271,24 @@ impl StateLockGuard {
 
         let serialized_state = serde_json::to_vec(state).context("Serializing state")?;
 
-        for esp in all_esps {
-            let efi = Efi::default();
-
-            let mounted = efi
-                .ensure_mounted_esp(self.sysroot_path.as_std_path(), Path::new(&esp.path()))
-                .context("Mounting ESP")?;
+        // Skip an ESP that the EFI component skips too, see run_update()
+        let installed = state
+            .installed
+            .get("EFI")
+            .and_then(|content| content.filetree.as_ref());
+        let efi = Efi::default();
+        for esp in all_esps.iter() {
+            let Some(mounted) = efi
+                .mount_installed_esp(self.sysroot_path.as_std_path(), esp, &all_esps, |esp| {
+                    match installed {
+                        Some(tree) => crate::efi::holds_any_of(tree, esp),
+                        None => Ok(esp.join("EFI").try_exists()?),
+                    }
+                })
+                .context("Mounting ESP")?
+            else {
+                continue;
+            };
 
             let dir = Dir::open_ambient_dir(&mounted, ambient_authority())?;
 
@@ -287,7 +303,7 @@ impl StateLockGuard {
             fsfreeze_thaw_cycle(dir.reopen_as_ownedfd()?)?;
             drop(dir);
             // This takes care of not unmounting ESP if it was already mounted
-            drop(efi);
+            efi.unmount()?;
         }
 
         Ok(())
