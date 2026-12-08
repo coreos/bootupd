@@ -118,21 +118,10 @@ This guide requires:
   - [ ] [submit a fast-track](https://github.com/coreos/fedora-coreos-config/actions/workflows/add-override.yml) for FCOS testing-devel
   - [ ] [submit a fast-track](https://github.com/coreos/fedora-coreos-config/actions/workflows/add-override.yml) for FCOS next-devel if it is [open](https://github.com/coreos/fedora-coreos-pipeline/blob/main/next-devel/README.md)
 
-- RHCOS packaging:
-  - [ ] update the `rust-bootupd` spec file
-    - bump the `Version`
-    - switch the `Release` back to `1%{?dist}`
-    - remove any patches obsoleted by the new release
-    - update changelog
-  - [ ] run `spectool -g -S rust-bootupd.spec`
-  - [ ] run `kinit your_account@REDHAT.COM`
-  - [ ] run `rhpkg new-sources <crate-name> <vendor-tarball-name>`
-  - [ ] PR the changes
-  - [ ] get the PR reviewed and merge it
-  - [ ] update your local repo and run `rhpkg build`
-
-CentOS Stream 9 packaging:
-  - [ ] to be written
+- For RHCOS/SCOS packaging, follow the `RELEASES.md` documentation in `team-operations`.
+  When it's time to move on to CentOS releases, open work items on that repo
+  using the provided templates for the current and previous streams (10 and 9
+  as of writing) and follow those.
 
 [rustup]: https://rustup.rs/
 [crates-io]: https://crates.io/
