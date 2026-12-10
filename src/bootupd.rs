@@ -28,7 +28,7 @@ use clap::crate_version;
 use fn_error_context::context;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -255,6 +255,41 @@ fn components_to_install<'a>(
     Ok(components)
 }
 
+/// The devices among `devices` to install the EFI component to: those with an
+/// ESP, each ESP once, as the disks of a firmware RAID array share one. `None`,
+/// for the ESP mounted at the destination, if no device has one, as with
+/// loopback devices or other setups where partition scanning fails.
+fn efi_install_targets(devices: &[Device]) -> Vec<Option<&Device>> {
+    let mut esps = HashSet::new();
+    let targets = devices
+        .iter()
+        .filter(|dev| match dev.find_partition_of_esp() {
+            Ok(esp) if esps.insert(esp.path()) => true,
+            Ok(esp) => {
+                log::info!(
+                    "ESP {} is shared by {} and an earlier device; installing to it once",
+                    esp.path(),
+                    dev.path()
+                );
+                false
+            }
+            Err(e) => {
+                log::warn!("Skipping device {} for EFI: {:#}", dev.path(), e);
+                false
+            }
+        })
+        .map(Some)
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        log::info!(
+            "No ESP partitions detected on specified devices; \
+             falling back to mounted ESP detection"
+        );
+        return vec![None];
+    }
+    targets
+}
+
 pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMode) -> Result<()> {
     let all_components = get_components_impl(opts.auto);
 
@@ -332,6 +367,29 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
 
     let mut state = SavedState::default();
     let mut installed_efi_vendor = None;
+    let sysroot = &Dir::open_ambient_dir(&opts.dest_root, ambient_authority())?;
+
+    // GRUB's static configs: those in /boot now, and the EFI ones below on
+    // every ESP that the EFI component is installed to, so that GRUB finds
+    // them whichever disk the system boots from.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64",
+        target_arch = "riscv64"
+    ))]
+    let static_configs = match configs.enabled_with_uuid() {
+        Some(uuid) if bootloader == Bootloader::Grub => {
+            state.static_configs = Some(get_static_config_meta()?);
+            Some(crate::grubconfigs::install(
+                sysroot,
+                Some(&source_root_dir),
+                uuid,
+            )?)
+        }
+        // No static configs, or not GRUB
+        _ => None,
+    };
 
     for &component in components.iter() {
         // Determine which devices to install to. For EFI, filter to only
@@ -340,30 +398,21 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
             // No devices specified: install once with auto-detection (None).
             vec![None]
         } else if component.component_type() == ComponentType::Efi {
-            // For EFI, only install to devices that have an ESP partition.
-            let esp_devices: Vec<&Device> = devices
-                .iter()
-                .filter(|dev| match dev.find_partition_of_esp() {
-                    Ok(_) => true,
-                    Err(e) => {
-                        log::warn!("Skipping device {} for EFI: {:#}", dev.path(), e);
-                        false
-                    }
-                })
-                .collect();
-            if esp_devices.is_empty() {
-                // No devices had a detectable ESP partition. This can happen with
-                // loopback devices or other setups where partition scanning fails.
-                // Fall back to auto-detection — the EFI component will look for
-                // an already-mounted ESP at the destination.
-                log::info!(
-                    "No ESP partitions detected on specified devices; \
-                     falling back to mounted ESP detection"
+            let targets = efi_install_targets(devices);
+            // So that an ESP mounted at the destination is used only for
+            // itself, if it is one of these
+            #[cfg(efi_arch)]
+            if let Some(efi) = component.as_any().downcast_ref::<crate::efi::Efi>() {
+                efi.set_install_esps(
+                    targets
+                        .iter()
+                        .flatten()
+                        .filter_map(|dev| dev.find_partition_of_esp().ok())
+                        .cloned()
+                        .collect(),
                 );
-                vec![None]
-            } else {
-                esp_devices.into_iter().map(Some).collect()
             }
+            targets
         } else {
             devices.iter().map(|dev| Some(dev)).collect()
         };
@@ -404,58 +453,34 @@ pub(crate) fn install(opts: &InstallOpts, devices: &[Device], configs: ConfigMod
                     installed_efi_vendor = Some(vendor);
                 }
             }
+            #[cfg(efi_arch)]
+            if let (Some(static_configs), Some(efi)) = (
+                &static_configs,
+                component.as_any().downcast_ref::<crate::efi::Efi>(),
+            ) {
+                let vendor = installed_efi_vendor
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("EFI vendor not found to install static grub config"))?;
+                let esp = efi.get_esp_mountpoint();
+                let esp = esp.as_ref().ok_or_else(|| {
+                    anyhow!("Mounted ESP not found to install static grub config")
+                })?;
+                let efidir = Dir::open_ambient_dir(esp.join("EFI"), ambient_authority())
+                    .context("Opening mounted ESP's EFI dir")?;
+                static_configs.install_efi(&efidir, vendor)?;
+            }
         }
     }
-    let sysroot = &Dir::open_ambient_dir(&opts.dest_root, ambient_authority())?;
-
+    // Components such as BIOS may have written to /boot since the configs
     #[cfg(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "powerpc64",
         target_arch = "riscv64"
     ))]
-    if bootloader == Bootloader::Grub {
-        match configs.enabled_with_uuid() {
-            Some(uuid) => {
-                let meta = get_static_config_meta()?;
-                state.static_configs = Some(meta);
-
-                let mut esp_dir = None;
-
-                #[cfg(efi_arch)]
-                {
-                    for c in &target_components {
-                        use crate::efi::Efi;
-
-                        if let Some(efi) = c.as_any().downcast_ref::<Efi>() {
-                            let mounted_esp_path = efi.get_esp_mountpoint();
-                            let mounted_esp_path = mounted_esp_path.as_ref().ok_or_else(|| {
-                                anyhow!("Mounted ESP not found to install static grub config")
-                            })?;
-
-                            esp_dir = Some(
-                                Dir::open_ambient_dir(mounted_esp_path, ambient_authority())
-                                    .context("Opening mounted ESP dir")?,
-                            );
-
-                            break;
-                        }
-                    }
-                }
-
-                crate::grubconfigs::install(
-                    sysroot,
-                    Some(&source_root_dir),
-                    installed_efi_vendor.as_deref(),
-                    uuid,
-                    esp_dir.as_ref(),
-                )?;
-            }
-            // On other architectures, assume that there's nothing to do.
-            None => {}
-        }
+    if let Some(static_configs) = &static_configs {
+        static_configs.sync_boot()?;
     }
-
     // Unmount the ESP, etc.
     drop(target_components);
 
@@ -1166,6 +1191,42 @@ fn strip_grub_config_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The disks in lsblk output, as bootc's blockdev crate's fixtures have them
+    fn lsblk_disks(json: &str) -> Vec<Device> {
+        #[derive(serde::Deserialize)]
+        struct Lsblk {
+            blockdevices: Vec<Device>,
+        }
+        serde_json::from_str::<Lsblk>(json).unwrap().blockdevices
+    }
+
+    #[test]
+    fn test_efi_install_targets() {
+        let paths = |devices: &[Device]| {
+            efi_install_targets(devices)
+                .into_iter()
+                .map(|d| d.map(|d| d.path()))
+                .collect::<Vec<_>>()
+        };
+        // A RAID1 root on two disks, each with an ESP of its own
+        let swraid = lsblk_disks(include_str!("../tests/fixtures/lsblk-swraid.json"));
+        assert_eq!(
+            paths(&swraid),
+            [Some("/dev/sda".to_string()), Some("/dev/sdb".to_string())]
+        );
+        // Two disks of a firmware RAID array, whose one ESP both lead to
+        let vroc = lsblk_disks(include_str!("../tests/fixtures/lsblk-vroc.json"));
+        assert_eq!(paths(&vroc), [Some("/dev/nvme0n1".to_string())]);
+        // Devices without an ESP leave the ESP mounted at the destination.
+        let no_esp = swraid
+            .iter()
+            .flat_map(|disk| disk.children.iter().flatten())
+            .filter(|part| part.path() == "/dev/sda2")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(paths(&no_esp), [None]);
+    }
 
     #[test]
     fn test_failpoint_update() {
