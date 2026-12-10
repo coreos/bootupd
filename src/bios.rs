@@ -12,7 +12,7 @@ use std::process::Command;
 use bootc_internal_blockdev::Device;
 
 use crate::bootloader::Bootloader;
-use crate::bootupd::{RootContext, Sysroot};
+use crate::bootupd::{PayloadBootloaders, RootContext, Sysroot};
 use crate::component::*;
 use crate::filetree::FileMetadata;
 use crate::filetree::FileTree;
@@ -161,6 +161,33 @@ fn check_grub_install(process_root: &Path) -> Result<()> {
 pub(crate) struct Bios {}
 
 impl Bios {
+    /// [`Component::payload_bootloaders`], looking for grub2-install and its
+    /// modules in `process_root`. The BIOS metadata alone is not enough, as it
+    /// can outlive them.
+    fn payload_bootloaders_with(
+        &self,
+        src_root: &str,
+        process_root: &Path,
+    ) -> Result<Option<PayloadBootloaders>> {
+        let src_dir = Dir::open_ambient_dir(src_root, ambient_authority())
+            .with_context(|| format!("opening source directory {src_root}"))?;
+        if self.get_component_update(&src_dir, None)?.is_none() {
+            return Ok(None);
+        }
+        let available = match check_grub_install(process_root) {
+            Ok(()) => vec![Bootloader::Grub],
+            Err(e) => {
+                log::warn!("Cannot install GRUB for BIOS with this system's grub2-install: {e:#}");
+                Vec::new()
+            }
+        };
+        Ok(Some(PayloadBootloaders {
+            available,
+            // `install` takes no default from the BIOS metadata
+            default: None,
+        }))
+    }
+
     // Run grub2-install from the process root, returning that root so
     // callers can identify the installer which was actually used
     fn run_grub_install(&self, dest_root: &str, device: &Device) -> Result<PathBuf> {
@@ -218,6 +245,11 @@ impl Component for Bios {
     /// `src_root`.
     fn check_payload(&self, _src_root: &str, _bootloader: Bootloader) -> Result<()> {
         check_grub_install(Path::new("/"))
+    }
+
+    fn payload_bootloaders(&self, src_root: &str) -> Result<Option<PayloadBootloaders>> {
+        // `install` runs grub2-install and its modules from the running system
+        self.payload_bootloaders_with(src_root, Path::new("/"))
     }
 
     fn install(
@@ -526,6 +558,59 @@ mod tests {
         link_grub_install(root, "true")?;
         assert_eq!(grub_install_bin(root)?, bin);
         check_grub_install(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_payload_bootloaders() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("valid UTF-8");
+        // Where `install` runs grub2-install from
+        let process_root = tempfile::tempdir()?;
+        let process_root = process_root.path();
+        let bios = Bios::default();
+        let payload = || bios.payload_bootloaders_with(root.as_str(), process_root);
+        assert_eq!(payload()?, None);
+
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        let meta = ContentMetadata {
+            timestamp: Utc::now(),
+            version: "grub2-tools 1:2.12-21.fc41".into(),
+            versions: Some(vec![Module {
+                name: "grub2-tools".into(),
+                evr: "1:2.12-21.fc41".into(),
+            }]),
+            #[cfg(efi_arch)]
+            default_bootloader: None,
+        };
+        write_update_metadata(root.as_str(), PathBuf::from("BIOS.json"), &meta)?;
+        // The metadata alone, as left after removing grub2-install
+        let none = PayloadBootloaders::default();
+        assert_eq!(payload()?, Some(none.clone()));
+
+        // grub2-install is not enough without its modules, nor are they
+        // without it.
+        let bin = link_grub_install(process_root, "true")?;
+        assert_eq!(payload()?, Some(none.clone()));
+        std::fs::remove_file(&bin)?;
+        let modules = process_root.join(GRUB_MODULES);
+        std::fs::create_dir_all(&modules)?;
+        std::fs::write(modules.join("modinfo.sh"), "")?;
+        assert_eq!(payload()?, Some(none.clone()));
+
+        // grub2-install must be one this process can run, successfully.
+        std::fs::write(&bin, "grub2-install")?;
+        assert_eq!(payload()?, Some(none.clone()));
+        std::fs::remove_file(&bin)?;
+        link_grub_install(process_root, "false")?;
+        assert_eq!(payload()?, Some(none));
+        std::fs::remove_file(&bin)?;
+        link_grub_install(process_root, "true")?;
+        let expected = PayloadBootloaders {
+            available: vec![Bootloader::Grub],
+            default: None,
+        };
+        assert_eq!(payload()?, Some(expected));
         Ok(())
     }
 
