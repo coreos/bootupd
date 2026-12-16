@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 use bootc_internal_utils::CommandRunExt;
@@ -20,22 +20,64 @@ const DROPINDIR: &str = "configs.d";
 const GRUBENV: &str = "grubenv";
 pub(crate) const GRUBCONFIG: &str = "grub.cfg";
 pub(crate) const GRUBCONFIG_BACKUP: &str = "grub.cfg.backup";
+const BOOTUUID: &str = "bootuuid.cfg";
 // The grub files that created by bootupd
-const GRUB_FILES: [&str; 3] = ["bootuuid.cfg", GRUBCONFIG, GRUBENV];
+const GRUB_FILES: [&str; 3] = [BOOTUUID, GRUBCONFIG, GRUBENV];
 
 // File mode for /boot/grub2/grub.config
 // https://github.com/coreos/bootupd/issues/952
 pub(crate) const GRUBCONFIG_FILE_MODE: u32 = 0o600;
 
-/// Install the static GRUB config files.
+/// What [`install`] wrote to /boot that GRUB on an ESP needs too, see
+/// [`StaticConfigs::install_efi`].
+pub(crate) struct StaticConfigs {
+    /// The static configs in the source root, [`CONFIGDIR`]
+    configdir: Dir,
+    /// /boot/grub2 in the target root
+    grub2dir: Dir,
+    /// Whether `install` wrote bootuuid.cfg
+    with_uuid: bool,
+}
+
+impl StaticConfigs {
+    /// Installs the static EFI config, and bootuuid.cfg if [`install`] wrote
+    /// it, into `<vendor>/` of `efidir`, the EFI directory of a mounted ESP.
+    #[cfg_attr(not(efi_arch), allow(dead_code))]
+    #[context("Installing static GRUB configs to EFI/{vendor}")]
+    pub(crate) fn install_efi(&self, efidir: &Dir, vendor: &str) -> Result<()> {
+        let vendor = Path::new(vendor);
+        let target = &vendor.join(GRUBCONFIG);
+        self.configdir
+            .copy("grub-static-efi.cfg", efidir, target)
+            .context("Copying static EFI")?;
+        println!("Installed: {:?}", Path::new("EFI").join(target));
+
+        if self.with_uuid {
+            let target = &vendor.join(BOOTUUID);
+            self.grub2dir
+                .copy(BOOTUUID, efidir, target)
+                .context("Writing bootuuid.cfg to efi dir")?;
+            println!("Installed: {:?}", Path::new("EFI").join(target));
+        }
+        fsfreeze_thaw_cycle(efidir.reopen_as_ownedfd()?)?;
+        Ok(())
+    }
+
+    /// Syncs the filesystem of /boot again, for what was written to it since
+    /// [`install`], such as GRUB's BIOS modules.
+    pub(crate) fn sync_boot(&self) -> Result<()> {
+        fsfreeze_thaw_cycle(self.grub2dir.reopen_as_ownedfd()?)
+    }
+}
+
+/// Install the static GRUB config files in /boot/grub2. Those for the ESPs
+/// follow with [`StaticConfigs::install_efi`], for each ESP.
 #[context("Installing static GRUB configs")]
 pub(crate) fn install(
     target_root: &Dir,
     src_root: Option<&Dir>,
-    installed_efi_vendor: Option<&str>,
     write_uuid: bool,
-    mounted_esp: Option<&Dir>,
-) -> Result<()> {
+) -> Result<StaticConfigs> {
     let bootdir = &target_root.open_dir("boot").context("Opening /boot")?;
     let boot_is_mount = {
         let root_dev = target_root.metadata(".")?.dev();
@@ -105,57 +147,30 @@ pub(crate) fn install(
     write_grubenv(&grub2dir).context("Create grubenv")?;
     ensure_file_permissions(&grub2dir, GRUBENV)?;
 
-    let uuid_path = if write_uuid {
+    if write_uuid {
         let target_fs = if boot_is_mount { bootdir } else { target_root };
         let bootfs_meta = crate::filesystem::inspect_filesystem(target_fs, ".")?;
         let bootfs_uuid = bootfs_meta
             .uuid
             .ok_or_else(|| anyhow::anyhow!("Failed to find UUID for boot"))?;
         let grub2_uuid_contents = format!("set BOOT_UUID=\"{bootfs_uuid}\"\n");
-        let uuid_path = "bootuuid.cfg";
-
         grub2dir
             .atomic_write_with_perms(
-                uuid_path,
+                BOOTUUID,
                 grub2_uuid_contents,
                 Permissions::from_mode(GRUBCONFIG_FILE_MODE),
             )
             .context("Writing bootuuid.cfg")?;
         println!("Installed: bootuuid.cfg");
-
-        Some(uuid_path)
-    } else {
-        None
-    };
+    }
 
     fsfreeze_thaw_cycle(grub2dir.reopen_as_ownedfd()?)?;
 
-    if let Some(vendordir) = installed_efi_vendor {
-        log::debug!("vendordir={:?}", &vendordir);
-        let vendor = PathBuf::from("EFI").join(vendordir);
-        let target = &vendor.join("grub.cfg");
-
-        if let Some(efidir) = mounted_esp {
-            configdir
-                .copy("grub-static-efi.cfg", &efidir, target)
-                .context("Copying static EFI")?;
-
-            println!("Installed: {target:?}");
-
-            if let Some(uuid_path) = uuid_path {
-                let target = &vendor.join(uuid_path);
-                grub2dir
-                    .copy(uuid_path, &efidir, target)
-                    .context("Writing bootuuid.cfg to efi dir")?;
-                println!("Installed: {target:?}");
-            }
-            fsfreeze_thaw_cycle(efidir.reopen_as_ownedfd()?)?;
-        } else {
-            println!("Could not find /boot/efi/EFI when installing {target:?}");
-        }
-    }
-
-    Ok(())
+    Ok(StaticConfigs {
+        configdir,
+        grub2dir,
+        with_uuid: write_uuid,
+    })
 }
 
 #[context("Create file boot/grub2/grubenv")]
@@ -232,19 +247,61 @@ mod tests {
         std::fs::create_dir_all(tdp.join("boot/grub2"))?;
         std::fs::create_dir_all(tdp.join("boot/efi/EFI/BOOT"))?;
         std::fs::create_dir_all(tdp.join("boot/efi/EFI/fedora"))?;
-        install(
-            &td,
-            None,
-            Some("fedora"),
-            false,
-            Some(&td.open_dir("boot/efi").unwrap()),
-        )
-        .unwrap();
+        install(&td, None, false)
+            .unwrap()
+            .install_efi(&td.open_dir("boot/efi/EFI").unwrap(), "fedora")
+            .unwrap();
 
         assert!(td.exists("boot/grub2/grub.cfg"));
         assert!(td.exists("boot/efi/EFI/fedora/grub.cfg"));
         Ok(())
     }
+
+    /// Each ESP gets the static EFI config and bootuuid.cfg.
+    #[test]
+    fn test_install_efi_to_every_esp() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let tdp = td.path();
+        std::fs::create_dir_all(tdp.join("configs"))?;
+        std::fs::write(tdp.join("configs/grub-static-efi.cfg"), "efi config")?;
+        std::fs::create_dir_all(tdp.join("boot/grub2"))?;
+        std::fs::write(tdp.join("boot/grub2/bootuuid.cfg"), "set BOOT_UUID=x")?;
+        let configs = StaticConfigs {
+            configdir: Dir::open_ambient_dir(tdp.join("configs"), ambient_authority())?,
+            grub2dir: Dir::open_ambient_dir(tdp.join("boot/grub2"), ambient_authority())?,
+            with_uuid: true,
+        };
+        for esp in ["esp1", "esp2"] {
+            std::fs::create_dir_all(tdp.join(esp).join("EFI/fedora"))?;
+            let efidir = Dir::open_ambient_dir(tdp.join(esp).join("EFI"), ambient_authority())?;
+            configs.install_efi(&efidir, "fedora")?;
+        }
+        for esp in ["esp1", "esp2"] {
+            let vendor = tdp.join(esp).join("EFI/fedora");
+            assert_eq!(
+                std::fs::read_to_string(vendor.join("grub.cfg"))?,
+                "efi config"
+            );
+            assert_eq!(
+                std::fs::read_to_string(vendor.join("bootuuid.cfg"))?,
+                "set BOOT_UUID=x"
+            );
+        }
+        // Without bootuuid.cfg, only the config
+        let configs = StaticConfigs {
+            with_uuid: false,
+            ..configs
+        };
+        std::fs::create_dir_all(tdp.join("esp3/EFI/fedora"))?;
+        configs.install_efi(
+            &Dir::open_ambient_dir(tdp.join("esp3/EFI"), ambient_authority())?,
+            "fedora",
+        )?;
+        assert!(tdp.join("esp3/EFI/fedora/grub.cfg").exists());
+        assert!(!tdp.join("esp3/EFI/fedora/bootuuid.cfg").exists());
+        Ok(())
+    }
+
     #[test]
     fn test_write_grubenv() -> Result<()> {
         // Skip this test if grub2-editenv is not installed
