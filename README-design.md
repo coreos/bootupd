@@ -53,7 +53,11 @@ install: in `usr/lib/efi`, exactly one version
 of the bootloader's component must contain a file with the name shim loads, e.g.
 `grubx64.efi`. Without `usr/lib/efi`, `install` copies the whole legacy update directory,
 `usr/lib/bootupd/updates/EFI`, which can only carry GRUB, and only if it contains that file.
-The payload must also contain exactly one shim binary. `install` reads the file tree it records
+The payload must also contain exactly one shim binary, which `install` must copy for that bootloader
+to a vendor directory directly below `EFI`. In `usr/lib/efi`, it must come from a `shim` component,
+as updates require. The bootloader's file must land in shim's directory under its exact name, since
+shim loads it from there, e.g. `EFI/fedora/grubx64.efi` beside `EFI/fedora/shimx64.efi`. The two may
+come from different components. `install` reads the file tree it records
 from within the source root before touching the ESP, so it refuses a payload that it cannot
 record before writing anything.
 

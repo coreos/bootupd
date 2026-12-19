@@ -317,20 +317,21 @@ impl Efi {
         ensure_one_version(bootloader, versions)
     }
 
-    /// Errors unless the update payload in `src_root` has exactly one shim
-    /// binary. After copying the payload, `install` takes the EFI vendor
-    /// directory from it, so it checks this before touching the ESP.
+    /// The one shim binary in the update payload in `src_root`. After copying
+    /// the payload, `install` takes the EFI vendor directory from the shim
+    /// binaries anywhere in the payload, so it checks this before touching
+    /// the ESP.
     ///
     /// Unlike the later vendor lookups, this fails on a payload directory that
     /// cannot be read, since one could hide a shim.
-    fn ensure_shim(&self, src_root: &Utf8Path) -> Result<()> {
-        ensure_single_shim(self.find_shims(src_root.as_std_path(), false)?)?;
-        Ok(())
+    fn ensure_shim(&self, src_root: &Utf8Path) -> Result<PathBuf> {
+        ensure_single_shim(self.find_shims(src_root.as_std_path(), false)?)
     }
 
     /// Checks the update payload in `src_root` before `install` touches the
     /// ESP, see [`Component::check_payload`]. Returns the file tree that
-    /// `install` records for `bootloader`.
+    /// `install` records for `bootloader`. Shim and the bootloader may come
+    /// from different components.
     #[context("Cannot install bootloader '{bootloader}'")]
     fn prepare_install(
         &self,
@@ -339,7 +340,10 @@ impl Efi {
     ) -> Result<filetree::FileTree> {
         ensure_payload_within(src_root)?;
         self.ensure_carried(src_root, bootloader)?;
-        self.ensure_shim(src_root)?;
+        let shim = self.ensure_shim(src_root)?;
+        let sources = copy_sources(src_root, bootloader, &shim)?;
+        let vendor = ensure_shim_placed(src_root, &sources, &shim)?;
+        ensure_loader_placed(&sources, &vendor)?;
         install_filetree(src_root, bootloader)
     }
 
@@ -358,6 +362,20 @@ impl Efi {
             .find(|p| p.exists())
             .ok_or_else(|| anyhow::anyhow!("Failed to find valid target path"))?;
         find_file_recursive(target, SHIM, skip_unreadable)
+    }
+}
+
+/// The `usr/lib/efi` components that `install` copies to the ESP for
+/// `bootloader`, which are all but those of other bootloaders. `None` without
+/// `usr/lib/efi`, where it copies the legacy update directory instead.
+fn install_components(
+    src_root: &Utf8Path,
+    bootloader: Bootloader,
+) -> Result<Option<Vec<EFIComponent>>> {
+    if payload_in_usr_lib_efi(src_root)? {
+        get_efi_component_from_usr(src_root, EFILIB, Some(bootloader))
+    } else {
+        Ok(None)
     }
 }
 
@@ -389,6 +407,112 @@ fn ensure_payload_within(src_root: &Utf8Path) -> Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("opening update dir {}", location.display())),
+    }
+}
+
+/// A directory that `install` copies as the ESP's EFI directory
+struct CopySource {
+    /// How to name it in messages
+    name: String,
+    /// Whether it carries the bootloader being installed
+    carries_bootloader: bool,
+    path: PathBuf,
+}
+
+/// The directories that `install` copies as the ESP's EFI directory for
+/// `bootloader` from the update payload in `src_root`. Errors where it would
+/// copy `shim` from a component other than 'shim'. Updates require shim in
+/// a 'shim' component, see [`ensure_boot_components`].
+fn copy_sources(
+    src_root: &Utf8Path,
+    bootloader: Bootloader,
+    shim: &Path,
+) -> Result<Vec<CopySource>> {
+    let Some(components) = install_components(src_root, bootloader)? else {
+        let updates = payload_location(src_root)?;
+        return Ok(vec![CopySource {
+            name: updates.display().to_string(),
+            carries_bootloader: true,
+            path: src_root.as_std_path().join(&updates),
+        }]);
+    };
+    let wanted = bootloader.efi_component_name();
+    components
+        .into_iter()
+        .map(|c| {
+            let path = src_root.join(&c.path).into_std_path_buf();
+            if c.name != "shim" && shim.starts_with(&path) {
+                bail!(
+                    "{SHIM} is in the '{}' component, not in a 'shim' component, which updates require",
+                    c.name
+                );
+            }
+            Ok(CopySource {
+                name: format!("the '{}' component", c.name),
+                carries_bootloader: c.name == wanted,
+                path,
+            })
+        })
+        .collect()
+}
+
+/// Errors unless `install` copies `shim` from one of `sources` directly into
+/// a vendor directory below the ESP's EFI directory, such as EFI/fedora.
+/// bootupd takes the vendor from shim's directory and registers
+/// EFI/<vendor>/<shim> with the firmware. Returns the vendor directory.
+fn ensure_shim_placed(src_root: &Utf8Path, sources: &[CopySource], shim: &Path) -> Result<String> {
+    let Some(installed) = sources
+        .iter()
+        .find_map(|source| shim.strip_prefix(&source.path).ok())
+    else {
+        let dir = shim.parent().unwrap_or(shim);
+        bail!(
+            "the update payload has {SHIM} only in {}, which is not installed with it",
+            dir.strip_prefix(src_root).unwrap_or(dir).display()
+        );
+    };
+    let mut parts = installed.iter();
+    let (Some(vendor), Some(_), None) = (parts.next(), parts.next(), parts.next()) else {
+        bail!(
+            "{SHIM} would be installed as EFI/{}, not directly in a vendor directory such as EFI/fedora",
+            installed.display()
+        );
+    };
+    Ok(vendor.to_string_lossy().into_owned())
+}
+
+/// Errors unless one of `sources` that carries the bootloader has its binary
+/// where shim loads it from. That is the file named [`BOOTLOADER_BIN`] in
+/// shim's `vendor` directory, by its exact name, as bootupd's update checks
+/// compare names exactly.
+fn ensure_loader_placed(sources: &[CopySource], vendor: &str) -> Result<()> {
+    let loader = Path::new(vendor).join(BOOTLOADER_BIN);
+    let carriers = sources
+        .iter()
+        .filter(|source| source.carries_bootloader)
+        .collect::<Vec<_>>();
+    for source in &carriers {
+        if file_type_at(&source.path.join(&loader))?.is_some_and(|t| t.is_file()) {
+            return Ok(());
+        }
+    }
+    let holder = carriers
+        .first()
+        .map_or("the update payload", |source| source.name.as_str());
+    bail!(
+        "{SHIM} would load EFI/{}, which {holder} does not provide",
+        loader.display()
+    );
+}
+
+/// The type of the file at `path`, not following a symbolic link, as
+/// [`holds_file`] sees files, or `None` without one. Other errors are
+/// returned.
+fn file_type_at(path: &Path) -> Result<Option<std::fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Checking for {}", path.display())),
     }
 }
 
@@ -733,11 +857,7 @@ impl Component for Efi {
         validate_esp_fstype(destd)?;
 
         let src_path = Utf8Path::new(src_root);
-        let efi_comps = if payload_in_usr_lib_efi(src_path)? {
-            get_efi_component_from_usr(src_path, EFILIB, Some(bootloader))?
-        } else {
-            None
-        };
+        let efi_comps = install_components(src_path, bootloader)?;
         let dest = destpath.to_str().with_context(|| {
             format!(
                 "Include invalid UTF-8 characters in dest {}",
@@ -2224,6 +2344,63 @@ Boot0003* test";
         assert_eq!(payload.available, [Bootloader::Grub]);
         agrees(root)?;
 
+        // Next to systemd-boot in EFI/fedora, payloads that `install` refuses
+        // for GRUB
+        const SDBOOT: &str = "systemd-boot/1.0-1/EFI/fedora";
+        #[derive(Debug)]
+        struct Layout {
+            /// Files in usr/lib/efi besides systemd-boot's
+            files: &'static [(&'static str, &'static str)],
+            /// Part of the error of the listing
+            refused: &'static str,
+        }
+        let layouts = [
+            // Shim only in systemd-boot's component, which a GRUB install
+            // does not copy and updates do not accept
+            Layout {
+                files: &[("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN), (SDBOOT, SHIM)],
+                refused: "which is not installed with it",
+            },
+            // GRUB in another directory than shim, which cannot load it there
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/redhat", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/fedora", SHIM),
+                ],
+                refused: "which the 'grub2' component does not provide",
+            },
+            // Shim and GRUB below a vendor directory
+            Layout {
+                files: &[
+                    ("grub2/1.0-1/EFI/extra/fedora", BOOTLOADER_BIN),
+                    ("shim/1.0-1/EFI/extra/fedora", SHIM),
+                ],
+                refused: "not directly in a vendor directory",
+            },
+        ];
+        for layout in layouts {
+            let td = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(td.path()).unwrap();
+            std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+            for (dir, name) in layout.files.iter().chain(&[(SDBOOT, BOOTLOADER_BIN)]) {
+                // Each a different file
+                let path = root.join(EFILIB).join(dir).join(name);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, path.as_str())?;
+            }
+            write_update_metadata(
+                root.as_str(),
+                efi.component_update_data_name(),
+                &create_test_meta("1.0-1"),
+            )?;
+            let err = efi.payload_bootloaders(root.as_str()).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(layout.refused),
+                "{layout:?}: {err:#}"
+            );
+            agrees(root)?;
+        }
+
         // A file that the recorded file tree refuses
         let td = tempfile::tempdir()?;
         let root = Utf8Path::from_path(td.path()).unwrap();
@@ -2910,6 +3087,151 @@ Boot0003* test";
         let err = available(&padded).expect_err("an unreadable payload must not look empty");
         let enametoolong = os_error_text(libc::ENAMETOOLONG);
         assert!(format!("{err:#}").contains(&enametoolong), "{err:#}");
+        Ok(())
+    }
+
+    /// `install` refuses a shim that it would not copy for the bootloader, or
+    /// that is not in a 'shim' component, which updates require, while a shim
+    /// component goes with every bootloader.
+    #[test]
+    fn test_install_refuses_shim_it_does_not_copy() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        for component in ["grub2/1:2.12-1", "systemd-boot/262-1"] {
+            let vendor = root.join(EFILIB).join(component).join("EFI/fedora");
+            std::fs::create_dir_all(&vendor)?;
+            std::fs::write(vendor.join(BOOTLOADER_BIN), component)?;
+        }
+        // The only shim is in systemd-boot's component, which a GRUB install
+        // does not copy.
+        let sdboot = root.join(EFILIB).join("systemd-boot/262-1/EFI/fedora");
+        std::fs::write(sdboot.join(SHIM), "shim")?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': the update payload has {SHIM} only in {EFILIB}/systemd-boot/262-1/EFI/fedora, which is not installed with it"
+            )),
+            "{err:#}"
+        );
+        let err = install_without_esp(root, Bootloader::Systemd).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'systemd': {SHIM} is in the 'systemd-boot' component, not in a 'shim' component, which updates require"
+            )),
+            "{err:#}"
+        );
+
+        // In a component of its own, shim is installed with either bootloader.
+        let shim = root.join(EFILIB).join("shim/16.1-1/EFI/fedora");
+        std::fs::create_dir_all(&shim)?;
+        std::fs::rename(sdboot.join(SHIM), shim.join(SHIM))?;
+        for bootloader in [Bootloader::Grub, Bootloader::Systemd] {
+            let err = install_without_esp(root, bootloader).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no mounted ESP"),
+                "{bootloader}: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `install` refuses a bootloader that would not land where shim loads it
+    /// from, its own directory.
+    #[test]
+    fn test_install_refuses_bootloader_shim_cannot_load() -> Result<()> {
+        // In usr/lib/efi, shim and the bootloader come from different
+        // components.
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        let shim = root.join(EFILIB).join("shim/16.1-1/EFI/fedora");
+        std::fs::create_dir_all(&shim)?;
+        std::fs::write(shim.join(SHIM), "shim")?;
+        let grub = root.join(EFILIB).join("grub2/1:2.12-1/EFI");
+        std::fs::create_dir_all(grub.join("redhat"))?;
+        std::fs::write(grub.join("redhat").join(BOOTLOADER_BIN), "grub")?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would load EFI/fedora/{BOOTLOADER_BIN}, which the 'grub2' component does not provide"
+            )),
+            "{err:#}"
+        );
+        std::fs::create_dir_all(grub.join("fedora"))?;
+        std::fs::rename(
+            grub.join("redhat").join(BOOTLOADER_BIN),
+            grub.join("fedora").join(BOOTLOADER_BIN),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+
+        // The legacy update directory
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        let updates = root.join(BOOTUPD_UPDATES_DIR).join("EFI");
+        for (vendor, binary) in [("fedora", SHIM), ("redhat", BOOTLOADER_BIN)] {
+            std::fs::create_dir_all(updates.join(vendor))?;
+            std::fs::write(updates.join(vendor).join(binary), "")?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2-efi-x64 1:2.12-1"),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would load EFI/fedora/{BOOTLOADER_BIN}, which {BOOTUPD_UPDATES_DIR}/EFI does not provide"
+            )),
+            "{err:#}"
+        );
+        std::fs::rename(
+            updates.join("redhat").join(BOOTLOADER_BIN),
+            updates.join("fedora").join(BOOTLOADER_BIN),
+        )?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
+    /// `install` refuses a shim below a vendor directory, since bootupd
+    /// registers EFI/<vendor>/<shim> with the firmware.
+    #[test]
+    fn test_install_refuses_nested_shim() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        for (dir, binary) in [
+            ("shim/16.1-1/EFI/extra/fedora", SHIM),
+            ("grub2/1:2.12-1/EFI/extra/fedora", BOOTLOADER_BIN),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(binary), "")?;
+        }
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with(&format!(
+                "Cannot install bootloader 'grub': {SHIM} would be installed as EFI/extra/fedora/{SHIM}, not directly in a vendor directory such as EFI/fedora"
+            )),
+            "{err:#}"
+        );
         Ok(())
     }
 
