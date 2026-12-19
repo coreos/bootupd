@@ -319,9 +319,9 @@ impl Efi {
     }
 
     /// The one shim binary in the update payload in `src_root`. After copying
-    /// the payload, `install` takes the EFI vendor directory from the shim
-    /// binaries anywhere in the payload, so it checks this before touching
-    /// the ESP.
+    /// the payload, `install` still takes the EFI vendor directory for the
+    /// static GRUB config from the shim binaries anywhere in the payload, so
+    /// it checks this before touching the ESP.
     ///
     /// Unlike the later vendor lookups, this fails on a payload directory that
     /// cannot be read, since one could hide a shim.
@@ -331,14 +331,15 @@ impl Efi {
 
     /// Checks the update payload in `src_root` before `install` touches the
     /// ESP, see [`Component::check_payload`]. Returns the file tree that
-    /// `install` records for `bootloader`. Shim and the bootloader may come
-    /// from different components.
+    /// `install` records for `bootloader`, and the EFI vendor directory that
+    /// it copies shim to, which it registers with the firmware. Shim and the
+    /// bootloader may come from different components.
     #[context("Cannot install bootloader '{bootloader}'")]
     fn prepare_install(
         &self,
         src_root: &Utf8Path,
         bootloader: Bootloader,
-    ) -> Result<filetree::FileTree> {
+    ) -> Result<(filetree::FileTree, String)> {
         ensure_payload_within(src_root)?;
         self.ensure_carried(src_root, bootloader)?;
         let shim = self.ensure_shim(src_root)?;
@@ -348,7 +349,7 @@ impl Efi {
         ensure_loader_placed(&sources, &vendor)?;
         let tree = install_filetree(src_root, bootloader)?;
         ensure_tree_matches(src_root, &tree, &copied, &bootloader.dirs_to_skip())?;
-        Ok(tree)
+        Ok((tree, vendor))
     }
 
     /// The shim binaries in the EFI update payload under `sysroot`, in
@@ -1072,7 +1073,7 @@ impl Component for Efi {
 
         // `install` checked this before installing any component, but this
         // can be called directly too.
-        let ft = self.prepare_install(Utf8Path::new(src_root), bootloader)?;
+        let (ft, vendor) = self.prepare_install(Utf8Path::new(src_root), bootloader)?;
 
         // Determine the destination path for the ESP.
         // If a device is provided, find and mount its ESP partition (unmounting
@@ -1108,27 +1109,21 @@ impl Component for Efi {
             )
         })?;
 
-        let efi_path = if let Some(efi_components) = efi_comps {
+        if let Some(efi_components) = efi_comps {
             for efi in efi_components {
                 filetree::copy_dir_with_args(&src_dir, efi.path.as_str(), dest, OPTIONS)?;
             }
-            EFILIB
         } else {
             let updates = component_updatedirname(self);
             let src = updates
                 .to_str()
                 .context("Include invalid UTF-8 characters in path")?;
             filetree::copy_dir_with_args(&src_dir, src, dest, OPTIONS)?;
-            &src.to_owned()
-        };
+        }
 
         if update_firmware {
             if let Some(dev) = device {
-                if let Some(vendordir) =
-                    self.get_efi_vendor(src_path.join(efi_path).as_std_path())?
-                {
-                    self.update_firmware(dev, destd, &vendordir)?
-                }
+                self.update_firmware(dev, destd, &vendor)?
             }
         }
         Ok(InstalledContent {
@@ -4000,6 +3995,28 @@ Boot0003* test";
         std::fs::rename(updates.join("EFI.real"), updates.join("EFI"))?;
         let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
         assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        Ok(())
+    }
+
+    /// The firmware's boot entry uses the vendor directory of the shim that
+    /// the checks found, not one looked up again after copying.
+    #[test]
+    fn test_prepare_install_returns_the_shim_vendor() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        for (dir, binary) in [
+            ("shim/16.1-1/EFI/fedora", SHIM),
+            ("grub2/1:2.12-1/EFI/fedora", BOOTLOADER_BIN),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(binary), binary)?;
+        }
+        // Where the lookup after copying looked first, from usr/lib/efi
+        std::fs::create_dir_all(root.join(EFILIB).join(EFILIB))?;
+        let (_, vendor) = Efi::default().prepare_install(root, Bootloader::Grub)?;
+        assert_eq!(vendor, "fedora");
         Ok(())
     }
 
