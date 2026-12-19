@@ -110,16 +110,19 @@ if at least one selected component can install it and, as `install`
 requires, every selected component that has update metadata and supports it
 can:
 
-- EFI needs exactly one version of the bootloader's component in
-  `usr/lib/efi` holding a file with the name shim loads (e.g. `grubx64.efi`),
-  and exactly one shim. Without `usr/lib/efi`, it can offer only GRUB, if
-  `usr/lib/bootupd/updates/EFI` holds that file.
+- EFI offers the bootloaders whose component in `usr/lib/efi` holds a file
+  with the name shim loads (e.g. `grubx64.efi`). Without `usr/lib/efi`, it can
+  offer only GRUB, if `usr/lib/bootupd/updates/EFI` holds that file. If
+  `install` would refuse one of these bootloaders, for example because two
+  versions of its component hold that file or the payload does not have
+  exactly one shim, the payload is broken and listing fails with the error
+  of `install`.
 - BIOS needs `grub2-install` and its modules on the running system, since
-  `install` runs them from there; only their presence is checked.
+  `install` runs them from there; only their presence is checked. A warning
+  says why it cannot install GRUB.
 
-Warnings say why a component cannot install a bootloader it carries. An
-unreadable source root or payload is an error. A real install can still fail
-because of its other options or target devices.
+An unreadable source root or payload is an error. A real install can still
+fail because of its other options or target devices.
 
 If the install only touches the ESP (no device on x86_64, or `--bootloader
 systemd` or `grub-cc`), pass `--component EFI` so the BIOS component cannot

@@ -602,7 +602,8 @@ impl PayloadBootloaders {
 /// for `status`, `src_root` need not be booted. See README-devel.md and
 /// [`combine_payload_bootloaders`] for how the selected components are
 /// combined. A `src_root` or selected payload that cannot be read is an error,
-/// even for a component `install` would skip.
+/// even for a component `install` would skip. So is an EFI payload that
+/// carries a bootloader `install` would refuse.
 #[context("Listing the bootloaders of the update payload")]
 pub(crate) fn payload_bootloaders(
     src_root: &str,
@@ -1474,16 +1475,21 @@ mod tests {
             }
             let data_name = components["EFI"].component_update_data_name();
             component::write_update_metadata(root.as_str(), data_name, &meta(Some(Systemd)))?;
-            let available = if with_shim {
-                vec![Grub, Systemd]
-            } else {
-                vec![]
-            };
+            let efi = ["EFI".to_string()];
+            if !with_shim {
+                // `install` would refuse both bootloaders, also without
+                // --component.
+                for components in [Some(&efi[..]), None] {
+                    let err = payload_bootloaders(root.as_str(), false, components).unwrap_err();
+                    let err = format!("{err:#}");
+                    assert!(err.contains(&format!("Failed to find {SHIM}")), "{err}");
+                }
+                continue;
+            }
             let expected = PayloadBootloaders {
-                available,
+                available: vec![Grub, Systemd],
                 default: Some(Systemd),
             };
-            let efi = ["EFI".to_string()];
             let payload = payload_bootloaders(root.as_str(), false, Some(&efi))?;
             assert_eq!(payload, expected, "{with_shim}");
             // Without --component, the BIOS component has no update metadata

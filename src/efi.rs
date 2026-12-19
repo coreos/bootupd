@@ -506,8 +506,9 @@ impl Component for Efi {
         let Some(meta) = self.get_component_update(&src_dir, None)? else {
             return Ok(None);
         };
-        // The bootloaders the payload carries that pass the checks `install`
-        // runs before touching the ESP, see Efi::check_payload
+        // The bootloaders the payload carries. A payload that carries one
+        // which `install` refuses is broken, so that fails the listing with
+        // the error of `install`, see Efi::check_payload.
         let src_path = Utf8Path::new(src_root);
         let carried = carried_bootloaders(src_path)?;
         if carried.is_empty() {
@@ -515,23 +516,14 @@ impl Component for Efi {
                 "The EFI update payload in {} carries no bootloader",
                 payload_location(src_path)?.display()
             );
+            // An unreadable payload is an error even without a bootloader to
+            // install, so search all of it for shims.
+            self.find_shims(src_path.as_std_path(), false)?;
         }
         let mut available = Vec::new();
-        for (bootloader, versions) in carried {
-            match ensure_one_version(bootloader, &versions) {
-                Ok(()) => available.push(bootloader),
-                Err(e) => log::warn!("Cannot install bootloader '{bootloader}': {e:#}"),
-            }
-        }
-        // An unreadable payload is an error, so search all of it for shims
-        // even without a bootloader to install. Like `install`, require
-        // exactly one shim only when there is one.
-        let shims = self.find_shims(src_path.as_std_path(), false)?;
-        if !available.is_empty() {
-            if let Err(e) = ensure_single_shim(shims) {
-                log::warn!("Cannot install {}: {e:#}", bootloader_names(&available));
-                available.clear();
-            }
+        for (bootloader, _) in carried {
+            self.check_payload(src_root, bootloader)?;
+            available.push(bootloader);
         }
         Ok(Some(PayloadBootloaders {
             available,
@@ -1965,7 +1957,7 @@ Boot0003* test";
     }
 
     /// What payload_bootloaders adds to bootloaders_in_payload: the metadata,
-    /// its default, and shim
+    /// its default, and the other checks of `install`, which fail the listing
     #[test]
     fn test_payload_bootloaders() -> Result<()> {
         use Bootloader::{Grub, Systemd};
@@ -1980,7 +1972,8 @@ Boot0003* test";
             /// A legacy update directory with GRUB, and whether it has the
             /// shim binary as well; `None` without that directory
             legacy_shim: Option<bool>,
-            expected: Option<&'static [Bootloader]>,
+            /// The bootloaders listed, or part of the error of the listing
+            expected: std::result::Result<Option<&'static [Bootloader]>, &'static str>,
         }
         let cases = [
             Case {
@@ -1988,14 +1981,14 @@ Boot0003* test";
                 default: None,
                 usr_lib_efi: Some(&["grub2", "shim"]),
                 legacy_shim: None,
-                expected: None,
+                expected: Ok(None),
             },
             Case {
                 metadata: Some(&["grub2", "shim", "systemd-boot"]),
                 default: Some(Systemd),
                 usr_lib_efi: Some(&["grub2", "shim", "systemd-boot"]),
                 legacy_shim: None,
-                expected: Some(&[Grub, Systemd]),
+                expected: Ok(Some(&[Grub, Systemd])),
             },
             // `install` needs shim for any bootloader.
             Case {
@@ -2003,7 +1996,7 @@ Boot0003* test";
                 default: None,
                 usr_lib_efi: Some(&["grub2", "systemd-boot"]),
                 legacy_shim: None,
-                expected: Some(&[]),
+                expected: Err("Failed to find shim"),
             },
             // Metadata not regenerated after removing systemd-boot, which
             // is still the default
@@ -2012,7 +2005,7 @@ Boot0003* test";
                 default: Some(Systemd),
                 usr_lib_efi: Some(&["grub2", "shim"]),
                 legacy_shim: None,
-                expected: Some(&[Grub]),
+                expected: Ok(Some(&[Grub])),
             },
             // The metadata of the legacy layout names packages.
             Case {
@@ -2020,33 +2013,56 @@ Boot0003* test";
                 default: None,
                 usr_lib_efi: None,
                 legacy_shim: Some(true),
-                expected: Some(&[Grub]),
+                expected: Ok(Some(&[Grub])),
             },
             Case {
                 metadata: Some(&["grub2-efi-x64"]),
                 default: None,
                 usr_lib_efi: None,
                 legacy_shim: Some(false),
-                expected: Some(&[]),
+                expected: Err("Failed to find shim"),
             },
         ];
         let efi = Efi::default();
-        // The answer agrees with `install`, as far as that gets without an ESP.
+        // The answer agrees with `install`, as far as that gets without an
+        // ESP. Where `install` refuses a bootloader the payload carries, the
+        // listing fails with the same error.
         let agrees = |root: &Utf8Path| -> Result<()> {
-            let available = efi
-                .payload_bootloaders(root.as_str())?
-                .map(|p| p.available)
-                .unwrap_or_default();
-            for bootloader in Bootloader::iter() {
-                let err = install_without_esp(root, bootloader).unwrap_err();
-                let installs = format!("{err:#}").contains("no mounted ESP");
-                assert_eq!(
-                    available.contains(&bootloader),
-                    installs,
-                    "{bootloader}: {err:#}"
-                );
+            let refusals = Bootloader::iter()
+                .map(|b| {
+                    (
+                        b,
+                        format!("{:#}", install_without_esp(root, b).unwrap_err()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            match efi.payload_bootloaders(root.as_str()) {
+                Ok(payload) => {
+                    let available = payload.map(|p| p.available).unwrap_or_default();
+                    for (bootloader, err) in &refusals {
+                        let installs = err.contains("no mounted ESP");
+                        assert_eq!(
+                            available.contains(bootloader),
+                            installs,
+                            "{bootloader}: {err}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    assert!(
+                        refusals.iter().any(|(_, err)| *err == e),
+                        "{e}: {refusals:?}"
+                    );
+                }
             }
             Ok(())
+        };
+        // The listing fails, saying `refused`.
+        let fails = |root: &Utf8Path, refused: &str| -> Result<()> {
+            let err = efi.payload_bootloaders(root.as_str()).unwrap_err();
+            assert!(format!("{err:#}").contains(refused), "{err:#}");
+            agrees(root)
         };
         for case in &cases {
             let td = tempfile::tempdir()?;
@@ -2090,15 +2106,19 @@ Boot0003* test";
                 };
                 write_update_metadata(root.as_str(), efi.component_update_data_name(), &meta)?;
             }
-            let expected = case.expected.map(|available| PayloadBootloaders {
-                available: available.to_vec(),
-                default: case.default,
-            });
-            assert_eq!(
-                efi.payload_bootloaders(root.as_str())?,
-                expected,
-                "{case:?}"
-            );
+            match (efi.payload_bootloaders(root.as_str()), case.expected) {
+                (Ok(listed), Ok(expected)) => {
+                    let expected = expected.map(|available| PayloadBootloaders {
+                        available: available.to_vec(),
+                        default: case.default,
+                    });
+                    assert_eq!(listed, expected, "{case:?}");
+                }
+                (Err(e), Err(refused)) => {
+                    assert!(format!("{e:#}").contains(refused), "{case:?}: {e:#}")
+                }
+                (listed, _) => panic!("{case:?}: {listed:?}"),
+            }
             agrees(root)?;
         }
 
@@ -2123,9 +2143,7 @@ Boot0003* test";
             efi.component_update_data_name(),
             &create_test_meta("1.0-1"),
         )?;
-        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
-        assert!(payload.available.is_empty(), "{payload:?}");
-        agrees(root)?;
+        fails(root, &format!("Found multiple {SHIM}"))?;
 
         // Two versions of grub2, which `install` refuses, next to systemd-boot
         let td = tempfile::tempdir()?;
@@ -2144,9 +2162,7 @@ Boot0003* test";
             efi.component_update_data_name(),
             &create_test_meta("1.0-1"),
         )?;
-        let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
-        assert_eq!(payload.available, [Bootloader::Systemd]);
-        agrees(root)?;
+        fails(root, "several versions of its 'grub2' component")?;
 
         // An older version of grub2 that an upgrade left empty, which does
         // not count, and a systemd-boot component whose binary does not have
