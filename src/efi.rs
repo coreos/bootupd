@@ -1097,6 +1097,7 @@ impl Component for Efi {
         let destd = &Dir::open_ambient_dir(&destpath, ambient_authority())
             .with_context(|| format!("opening dest dir {}", destpath.display()))?;
         validate_esp_fstype(destd)?;
+        ensure_numbered_short_names(destd, &destpath)?;
 
         let src_path = Utf8Path::new(src_root);
         let efi_comps = install_components(src_path, bootloader)?;
@@ -1340,6 +1341,31 @@ impl Drop for Efi {
         log::debug!("Unmounting {:?}", self.mountpoint);
         let _ = self.unmount();
     }
+}
+
+/// Whether vfat mount `options`, as findmnt lists them, give long names
+/// numbered short names, see [`ensure_numbered_short_names`]
+fn numbered_short_names(options: &str) -> bool {
+    !options.split(',').any(|option| option == "nonumtail")
+}
+
+/// Errors when the ESP whose mount root is `esp`, at `path`, is mounted with
+/// `nonumtail`. vfat then gives a long name the short name made of its first
+/// characters while no entry has it. So copying a payload can make it the
+/// name of another entry, depending on the order. CentOS's shim, for one,
+/// has `shimaa64.efi` beside `shimaa64-centos.efi`, which could take the
+/// short name `SHIMAA64.EFI`. Without `nonumtail`, such short names end in a
+/// number, such as `SHIMAA~1.EFI`, and payloads with names of that form are
+/// refused. `install` checks this before it copies anything to the ESP.
+fn ensure_numbered_short_names(esp: &Dir, path: &Path) -> Result<()> {
+    let fs = crate::filesystem::inspect_filesystem(esp, ".")?;
+    if !numbered_short_names(&fs.options) {
+        bail!(
+            "The ESP at {} is mounted with nonumtail, which can give a file bootupd copies the name of another. Remove nonumtail from its mount options, then unmount and mount it again, since a remount keeps it.",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn validate_esp_fstype(dir: &Dir) -> Result<()> {
@@ -3975,6 +4001,16 @@ Boot0003* test";
         let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
         assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
         Ok(())
+    }
+
+    #[test]
+    fn test_numbered_short_names() {
+        // As findmnt lists the options of a default mount
+        let options = "rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=winnt,errors=remount-ro";
+        assert!(numbered_short_names(options));
+        assert!(numbered_short_names("rw,relatime,numtail"));
+        assert!(!numbered_short_names(&format!("{options},nonumtail")));
+        assert!(!numbered_short_names("nonumtail,rw"));
     }
 
     /// `install` reads the payload within the source root, and the file tree

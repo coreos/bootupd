@@ -69,6 +69,10 @@ copies of one directory or file at the same path. No entry may have a name that 
 another one as its short name, such as `RELEAS~1`. The recorded file tree must hold exactly the
 files `install` copies.
 
+`install` refuses an ESP mounted with `nonumtail`. There, FAT gives a long name the short name
+made of its first characters, such as `SHIMAA64.EFI` for `shimaa64-centos.efi`, which can be the
+name of another file it copies.
+
 ## Upgrade edges
 
 We don't necessarily want to update the bootloader data, even if a new update happens to be provided.
