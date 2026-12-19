@@ -2974,30 +2974,47 @@ Boot0003* test";
             refused: String,
         }
         let not_utf8 = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
-        let ilseq = format!("Getting file name: {}", os_error_text(libc::EILSEQ));
         let cases = [
             // A name that is not UTF-8, in a component's EFI directory, and
             // outside it, where the file tree reads too
             Case {
                 path: Path::new("grub2/1:2.12-1/EFI/fedora").join(not_utf8),
                 is_file: true,
-                refused: ilseq.clone(),
+                refused: "File grub2/1:2.12-1/EFI/fedora/notes-\u{FFFD}.txt has a name that is not UTF-8"
+                    .into(),
             },
             Case {
                 path: Path::new("grub2").join(not_utf8),
                 is_file: false,
-                refused: ilseq,
+                refused: "File grub2/notes-\u{FFFD}.txt has a name that is not UTF-8".into(),
             },
             // bootupd's temporary prefix
             Case {
                 path: "shim/16.1-1/EFI/fedora/.btmp.x".into(),
                 is_file: true,
-                refused: "File .btmp.x contains our temporary prefix!".into(),
+                refused: "File shim/16.1-1/EFI/fedora/.btmp.x contains our temporary prefix!"
+                    .into(),
             },
             Case {
                 path: ".btmp.leftover".into(),
                 is_file: true,
                 refused: "File .btmp.leftover contains our temporary prefix!".into(),
+            },
+            // The prefix in another case, which is the same on the ESP
+            Case {
+                path: "shim/16.1-1/EFI/.BTMP.fedora/notes.txt".into(),
+                is_file: true,
+                refused: "File shim/16.1-1/EFI/.BTMP.fedora contains our temporary prefix!"
+                    .into(),
+            },
+            // Another component's file where GRUB goes, which one of them
+            // would replace on the ESP
+            Case {
+                path: Path::new("shim/16.1-1/EFI/fedora").join(BOOTLOADER_BIN),
+                is_file: true,
+                refused: format!(
+                    "grub2/1:2.12-1/EFI/fedora/{BOOTLOADER_BIN} and shim/16.1-1/EFI/fedora/{BOOTLOADER_BIN} would both be installed as fedora/{BOOTLOADER_BIN}, with different contents"
+                ),
             },
         ];
         for case in cases {
