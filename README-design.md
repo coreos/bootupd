@@ -61,6 +61,14 @@ come from different components. `install` reads the file tree it records
 from within the source root before touching the ESP, so it refuses a payload that it cannot
 record before writing anything.
 
+`install` copies the components one over another to the ESP's FAT file system. FAT ignores case
+and trailing dots and cannot hold symbolic links or some names, while the file tree bootupd
+records and its updates compare names exactly. So the files `install` copies must have names FAT
+can hold and include no symbolic links. Entries whose names would be the same on the ESP must be
+copies of one directory or file at the same path. No entry may have a name that FAT can give
+another one as its short name, such as `RELEAS~1`. The recorded file tree must hold exactly the
+files `install` copies.
+
 ## Upgrade edges
 
 We don't necessarily want to update the bootloader data, even if a new update happens to be provided.
