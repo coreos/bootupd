@@ -292,7 +292,6 @@ impl Efi {
 
     /// Errors unless the update payload in `src_root` carries `bootloader`
     /// once, which `install` checks before touching the ESP.
-    #[context("Cannot install bootloader '{bootloader}'")]
     fn ensure_carried(&self, src_root: &Utf8Path, bootloader: Bootloader) -> Result<()> {
         let carried = carried_bootloaders(src_root)?;
         let Some((_, versions)) = carried.iter().find(|(b, _)| *b == bootloader) else {
@@ -329,6 +328,21 @@ impl Efi {
         Ok(())
     }
 
+    /// Checks the update payload in `src_root` before `install` touches the
+    /// ESP, see [`Component::check_payload`]. Returns the file tree that
+    /// `install` records for `bootloader`.
+    #[context("Cannot install bootloader '{bootloader}'")]
+    fn prepare_install(
+        &self,
+        src_root: &Utf8Path,
+        bootloader: Bootloader,
+    ) -> Result<filetree::FileTree> {
+        ensure_payload_within(src_root)?;
+        self.ensure_carried(src_root, bootloader)?;
+        self.ensure_shim(src_root)?;
+        install_filetree(src_root, bootloader)
+    }
+
     /// The shim binaries in the EFI update payload under `sysroot`, in
     /// `usr/lib/efi`, or else in the legacy update directory, or else, as a
     /// last resort, anywhere in `sysroot`. A directory that cannot be read
@@ -344,6 +358,37 @@ impl Efi {
             .find(|p| p.exists())
             .ok_or_else(|| anyhow::anyhow!("Failed to find valid target path"))?;
         find_file_recursive(target, SHIM, skip_unreadable)
+    }
+}
+
+/// The file tree that `install` records for `bootloader`, read from the
+/// update payload in `src_root`. All of the bootloaders' binaries are named
+/// [`BOOTLOADER_BIN`], the name shim loads, so the tree leaves out the other
+/// bootloaders' components.
+fn install_filetree(src_root: &Utf8Path, bootloader: Bootloader) -> Result<filetree::FileTree> {
+    let src = Dir::open_ambient_dir(src_root, ambient_authority())
+        .with_context(|| format!("opening source directory {src_root}"))?;
+    // Opened within the source root, so that a symbolic link leading out of
+    // it fails
+    let location = payload_location(src_root)?;
+    let dir = src
+        .open_dir(&location)
+        .with_context(|| format!("opening update dir {}", location.display()))?;
+    filetree::FileTree::new_from_dir(&dir, Some(bootloader.dirs_to_skip()))
+}
+
+/// Errors when the update payload's directory in `src_root` leads out of it
+/// through a symbolic link, which [`install_filetree`] refuses, so that no
+/// other check reads outside the source root first. A missing directory is
+/// left to those checks.
+fn ensure_payload_within(src_root: &Utf8Path) -> Result<()> {
+    let src = Dir::open_ambient_dir(src_root, ambient_authority())
+        .with_context(|| format!("opening source directory {src_root}"))?;
+    let location = payload_location(src_root)?;
+    match src.open_dir(&location) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("opening update dir {}", location.display())),
     }
 }
 
@@ -510,6 +555,7 @@ impl Component for Efi {
         // which `install` refuses is broken, so that fails the listing with
         // the error of `install`, see Efi::check_payload.
         let src_path = Utf8Path::new(src_root);
+        ensure_payload_within(src_path)?;
         let carried = carried_bootloaders(src_path)?;
         if carried.is_empty() {
             log::warn!(
@@ -636,11 +682,11 @@ impl Component for Efi {
         }))
     }
 
-    /// Refuses a payload without the bootloader, or without exactly one shim.
+    /// Refuses a payload without the bootloader, without exactly one shim, or
+    /// with a file tree that `install` cannot record.
     fn check_payload(&self, src_root: &str, bootloader: Bootloader) -> Result<()> {
-        let src_root = Utf8Path::new(src_root);
-        self.ensure_carried(src_root, bootloader)?;
-        self.ensure_shim(src_root)
+        self.prepare_install(Utf8Path::new(src_root), bootloader)?;
+        Ok(())
     }
 
     fn install(
@@ -660,7 +706,7 @@ impl Component for Efi {
 
         // `install` checked this before installing any component, but this
         // can be called directly too.
-        self.check_payload(src_root, bootloader)?;
+        let ft = self.prepare_install(Utf8Path::new(src_root), bootloader)?;
 
         // Determine the destination path for the ESP.
         // If a device is provided, find and mount its ESP partition (unmounting
@@ -712,18 +758,6 @@ impl Component for Efi {
             filetree::copy_dir_with_args(&src_dir, src, dest, OPTIONS)?;
             &src.to_owned()
         };
-
-        // Now that we have multiple bootloaders (all named grubx64.efi/grubaa64.efi
-        // due to that name being baked into the shim), we can't blindly use the key
-        // "fedora/grubx64.efi" to refer to the installed bootloader, hence we ask for
-        // any extra bootloaders to not be included in the FileTree
-        let dirs_to_skip = bootloader.dirs_to_skip();
-
-        // Get filetree from efi path
-        let ft = crate::filetree::FileTree::new_from_dir(
-            &src_dir.open_dir(efi_path)?,
-            Some(dirs_to_skip),
-        )?;
 
         if update_firmware {
             if let Some(dev) = device {
@@ -1311,6 +1345,7 @@ fn carried_bootloaders(src_root: &Utf8Path) -> Result<Vec<(Bootloader, Vec<Strin
 /// image without `usr/lib/efi` whose metadata bootupd 0.4.0 or newer
 /// generated, as that names packages.
 pub(crate) fn bootloaders_in_payload(src_root: &Utf8Path) -> Result<Vec<Bootloader>> {
+    ensure_payload_within(src_root)?;
     Ok(carried_bootloaders(src_root)?
         .into_iter()
         .map(|(bootloader, _)| bootloader)
@@ -2188,6 +2223,40 @@ Boot0003* test";
         let payload = efi.payload_bootloaders(root.as_str())?.unwrap();
         assert_eq!(payload.available, [Bootloader::Grub]);
         agrees(root)?;
+
+        // A file that the recorded file tree refuses
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        for (dir, name) in [
+            ("grub2/1.0-1/EFI/fedora", BOOTLOADER_BIN),
+            ("shim/1.0-1/EFI/fedora", SHIM),
+        ] {
+            let dir = root.join(EFILIB).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(name), "")?;
+        }
+        write_update_metadata(
+            root.as_str(),
+            efi.component_update_data_name(),
+            &create_test_meta("1.0-1"),
+        )?;
+        std::fs::write(root.join(EFILIB).join(".btmp.leftover"), "")?;
+        fails(root, "contains our temporary prefix")?;
+
+        // A usr/lib/efi that links out of the source root, which `install`
+        // reads the file tree from, is an error, as for `install`.
+        std::fs::remove_file(root.join(EFILIB).join(".btmp.leftover"))?;
+        let outside = tempfile::tempdir()?;
+        std::fs::rename(root.join(EFILIB), outside.path().join("efi"))?;
+        std::os::unix::fs::symlink(outside.path().join("efi"), root.join(EFILIB))?;
+        // Without shim there, a check that read outside the source root
+        // first would answer differently.
+        std::fs::remove_file(outside.path().join("efi/shim/1.0-1/EFI/fedora").join(SHIM))?;
+        let err = efi.payload_bootloaders(root.as_str()).unwrap_err();
+        assert!(format!("{err:#}").contains("opening update dir"), "{err:#}");
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("opening update dir"), "{err:#}");
         Ok(())
     }
 
@@ -2841,6 +2910,137 @@ Boot0003* test";
         let err = available(&padded).expect_err("an unreadable payload must not look empty");
         let enametoolong = os_error_text(libc::ENAMETOOLONG);
         assert!(format!("{err:#}").contains(&enametoolong), "{err:#}");
+        Ok(())
+    }
+
+    /// `install` reads the payload within the source root, and the file tree
+    /// it records before it touches the ESP, so a `usr/lib/efi` that links
+    /// out of the source root fails before anything reads there.
+    #[test]
+    fn test_install_reads_its_file_tree_first() -> Result<()> {
+        let payload = |dir: &Utf8Path| -> Result<()> {
+            for (sub, binary) in [
+                ("shim/16.1-1/EFI/fedora", SHIM),
+                ("grub2/1:2.12-1/EFI/fedora", BOOTLOADER_BIN),
+            ] {
+                std::fs::create_dir_all(dir.join(sub))?;
+                std::fs::write(dir.join(sub).join(binary), binary)?;
+            }
+            Ok(())
+        };
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+        std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+        write_update_metadata(
+            root.as_str(),
+            PathBuf::from("EFI.json"),
+            &create_test_meta("grub2 1:2.12-1"),
+        )?;
+        let efilib = root.join(EFILIB);
+        // A link within the image
+        payload(&root.join("usr/lib/efi.real"))?;
+        std::os::unix::fs::symlink("efi.real", &efilib)?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        // A link out of it
+        let outside = tempfile::tempdir()?;
+        let outside = Utf8Path::from_path(outside.path()).expect("UTF-8");
+        payload(outside)?;
+        // Without shim there, a check that read outside the source root
+        // first would fail differently.
+        std::fs::remove_file(outside.join("shim/16.1-1/EFI/fedora").join(SHIM))?;
+        std::fs::remove_file(&efilib)?;
+        std::os::unix::fs::symlink(outside, &efilib)?;
+        let err = install_without_esp(root, Bootloader::Grub).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("opening update dir {EFILIB}")),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// `install` refuses a payload whose file tree it cannot record before it
+    /// touches the ESP.
+    #[test]
+    fn test_install_refuses_what_its_file_tree_refuses() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        #[derive(Debug)]
+        struct Case {
+            /// An entry below usr/lib/efi
+            path: PathBuf,
+            /// Whether it is a file, or else a directory
+            is_file: bool,
+            /// Why the file tree refuses it
+            refused: String,
+        }
+        let not_utf8 = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
+        let ilseq = format!("Getting file name: {}", os_error_text(libc::EILSEQ));
+        let cases = [
+            // A name that is not UTF-8, in a component's EFI directory, and
+            // outside it, where the file tree reads too
+            Case {
+                path: Path::new("grub2/1:2.12-1/EFI/fedora").join(not_utf8),
+                is_file: true,
+                refused: ilseq.clone(),
+            },
+            Case {
+                path: Path::new("grub2").join(not_utf8),
+                is_file: false,
+                refused: ilseq,
+            },
+            // bootupd's temporary prefix
+            Case {
+                path: "shim/16.1-1/EFI/fedora/.btmp.x".into(),
+                is_file: true,
+                refused: "File .btmp.x contains our temporary prefix!".into(),
+            },
+            Case {
+                path: ".btmp.leftover".into(),
+                is_file: true,
+                refused: "File .btmp.leftover contains our temporary prefix!".into(),
+            },
+        ];
+        for case in cases {
+            let td = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(td.path()).expect("UTF-8");
+            std::fs::create_dir_all(root.join(BOOTUPD_UPDATES_DIR))?;
+            write_update_metadata(
+                root.as_str(),
+                PathBuf::from("EFI.json"),
+                &create_test_meta("grub2 1:2.12-1"),
+            )?;
+            let efilib = root.join(EFILIB);
+            for (path, contents) in [
+                (efilib.join("shim/16.1-1/EFI/fedora").join(SHIM), "shim"),
+                (
+                    efilib
+                        .join("grub2/1:2.12-1/EFI/fedora")
+                        .join(BOOTLOADER_BIN),
+                    "grub",
+                ),
+            ] {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(path, contents)?;
+            }
+            let path = efilib.as_std_path().join(&case.path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            if case.is_file {
+                std::fs::write(&path, "")?;
+            } else {
+                std::fs::create_dir(&path)?;
+            }
+            let err = format!(
+                "{:#}",
+                install_without_esp(root, Bootloader::Grub).unwrap_err()
+            );
+            assert!(
+                err.ends_with(&format!(
+                    "Cannot install bootloader 'grub': {}",
+                    case.refused
+                )),
+                "{case:?}: {err}"
+            );
+        }
         Ok(())
     }
 
