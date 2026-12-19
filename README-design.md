@@ -47,7 +47,14 @@ deciding if an update is required.
 An update payload must carry the components the system boots from, such as the bootloader.
 Where the installed content includes shim, the payload must carry it too.
 `bootupctl update` refuses a payload which does not, since applying it would remove those
-files from the ESP. When `bootupctl backend install` installs the EFI component, it also checks
+files from the ESP. The ESP's FAT file system treats names that differ only in case or trailing
+dots as one, and makes up short names such as `RELEAS~1` for long names, while bootupd would apply
+such names as two. So `bootupctl update` also refuses a payload that, with the installed files,
+names a directory directly below `EFI` two ways, or that names any entry two ways itself. It
+cannot stage a file that replaces a directory on the ESP, so it refuses that too. Adopting an ESP
+refuses a payload that names an entry two ways itself.
+
+When `bootupctl backend install` installs the EFI component, it also checks
 the EFI update payload before installing any component. The payload must carry the bootloader to
 install: in `usr/lib/efi`, exactly one version
 of the bootloader's component must contain a file with the name shim loads, e.g.
@@ -69,9 +76,9 @@ copies of one directory or file at the same path. No entry may have a name that 
 another one as its short name, such as `RELEAS~1`. The recorded file tree must hold exactly the
 files `install` copies.
 
-`install` refuses an ESP mounted with `nonumtail`. There, FAT gives a long name the short name
-made of its first characters, such as `SHIMAA64.EFI` for `shimaa64-centos.efi`, which can be the
-name of another file it copies.
+`install`, updates and adoption refuse an ESP mounted with `nonumtail`. There, FAT gives a long
+name the short name made of its first characters, such as `SHIMAA64.EFI` for
+`shimaa64-centos.efi`, which can be the name of another file bootupd copies.
 
 ## Upgrade edges
 

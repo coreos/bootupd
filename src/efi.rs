@@ -1008,6 +1008,8 @@ impl Component for Efi {
         let updated = self.get_update_payload_dir(rootcxt.as_sysroot())?;
         let updatef = filetree::FileTree::new_from_dir(&updated, Some(bootloader.dirs_to_skip()))
             .context("reading update dir")?;
+        ensure_one_spelling(None, &updatef)?;
+        ensure_update_names(&updatef)?;
 
         let esp_devices = esp_devices.unwrap_or_default();
         for esp in esp_devices {
@@ -1017,6 +1019,10 @@ impl Component for Efi {
             let efidir = Dir::open_ambient_dir(&destpath.join("EFI"), ambient_authority())
                 .context("opening EFI dir")?;
             validate_esp_fstype(&efidir)?;
+            ensure_numbered_short_names(
+                &Dir::open_ambient_dir(destpath, ambient_authority())?,
+                destpath,
+            )?;
 
             // For adoption, we should only touch files that we know about.
             let diff = updatef.relative_diff_to(&efidir)?;
@@ -1168,6 +1174,8 @@ impl Component for Efi {
         let diff = currentf.diff(&updatef)?;
 
         ensure_boot_binaries(currentf, &updatef, boots_via_shim)?;
+        ensure_one_spelling(Some(currentf), &updatef)?;
+        ensure_update_names(&updatef)?;
 
         let Some(esp_devices) = rootcxt.device.find_colocated_esps()? else {
             anyhow::bail!("Failed to find all esp devices");
@@ -1179,6 +1187,10 @@ impl Component for Efi {
             let destdir = Dir::open_ambient_dir(&destpath.join("EFI"), ambient_authority())
                 .context("opening EFI dir")?;
             validate_esp_fstype(&destdir)?;
+            ensure_numbered_short_names(
+                &Dir::open_ambient_dir(destpath, ambient_authority())?,
+                destpath,
+            )?;
             log::trace!("applying diff: {}", &diff);
             filetree::apply_diff(&updated, &destdir, &diff, None)
                 .context("applying filesystem changes")?;
@@ -1351,7 +1363,8 @@ fn numbered_short_names(options: &str) -> bool {
 /// has `shimaa64.efi` beside `shimaa64-centos.efi`, which could take the
 /// short name `SHIMAA64.EFI`. Without `nonumtail`, such short names end in a
 /// number, such as `SHIMAA~1.EFI`, and payloads with names of that form are
-/// refused. `install` checks this before it copies anything to the ESP.
+/// refused. `install`, updates and adoption check this before they copy
+/// anything to that ESP.
 fn ensure_numbered_short_names(esp: &Dir, path: &Path) -> Result<()> {
     let fs = crate::filesystem::inspect_filesystem(esp, ".")?;
     if !numbered_short_names(&fs.options) {
@@ -1808,6 +1821,160 @@ fn ensure_boot_binaries(
             anyhow::bail!(
                 "The update payload does not include '{name}' at '{path}', refusing to remove it from the ESP"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Errors when bootupd cannot apply the file tree `update` over `current`,
+/// the installed one if there is one. The ESP's FAT file system ignores case
+/// and trailing dots, see [`filetree::fat_key`], while
+/// [`filetree::apply_diff`] compares names exactly. So it refuses these.
+/// - A directory directly below EFI named two ways across both trees.
+///   `apply_diff` would stage it twice, swapping the one directory in twice
+///   and so undoing its own changes.
+/// - An entry named two ways within either tree. bootupd tracks it as two
+///   files, so the copy writes one over the other, and an update removing
+///   one name removes the file.
+/// - An entry that is both a file and a directory within either tree,
+///   which `apply_diff` cannot stage.
+/// - A file in `update` where `current` has a directory, which `apply_diff`
+///   cannot stage either. It refuses that itself where the ESP has a
+///   directory that the trees miss.
+/// - A name within either tree that FAT may give another entry as its short
+///   name, see [`fat_short_name_like`]. Staging copies a directory's
+///   entries, and writes and removes them, by names that FAT can resolve to
+///   the other entry.
+/// - A directory directly below EFI in `update` whose name ends in a dot.
+///   FAT drops the dot, so a later update naming the directory without it
+///   would name it another way than this tree.
+///
+/// Further below, `update` may name an entry another way than `current`.
+/// `apply_diff` removes the old name before it writes the new one, in the
+/// same staging copy.
+/// Errors when the file tree `update` has a name or a file that `install`
+/// refuses too, see [`fat_refuses`] and [`too_long_to_stage`], or a file over
+/// FAT's 4 GiB limit. [`filetree::apply_diff`] would otherwise fail halfway,
+/// after it has removed files from the ESP.
+fn ensure_update_names(update: &filetree::FileTree) -> Result<()> {
+    let mut files = update
+        .children
+        .iter()
+        .map(|(path, meta)| (Utf8Path::new(path), meta.size))
+        .collect::<Vec<_>>();
+    files.sort();
+    for (path, size) in files {
+        if size > u64::from(u32::MAX) {
+            bail!("EFI/{path} is a file too large for the ESP's FAT file system, which bootupd cannot apply");
+        }
+        if path.iter().any(|part| fat_refuses(part.as_ref())) {
+            bail!("EFI/{path} has a name the ESP's FAT file system cannot hold, which bootupd cannot apply");
+        }
+        // apply_diff stages each entry directly below EFI, a file or a
+        // directory, under its temporary prefix
+        let staged = path.iter().next().unwrap_or(path.as_str());
+        if too_long_to_stage(staged.as_ref()) {
+            bail!(
+                "EFI/{staged} has a name too long for bootupd to stage, which bootupd cannot apply"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ensure_one_spelling(
+    current: Option<&filetree::FileTree>,
+    update: &filetree::FileTree,
+) -> Result<()> {
+    /// Adds the entry `name`, a file or not, to `seen`, failing on another
+    /// spelling or kind of it there
+    fn one_entry<'a>(
+        seen: &mut HashMap<Vec<u8>, (&'a str, bool)>,
+        name: &'a str,
+        file: bool,
+    ) -> Result<()> {
+        match seen.entry(filetree::fat_key(Path::new(name))) {
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert((name, file));
+            }
+            hash_map::Entry::Occupied(first) => {
+                let (first_name, first_file) = *first.get();
+                if first_name != name {
+                    anyhow::bail!(
+                        "One ESP entry would be named both EFI/{first_name} and EFI/{name}, which bootupd cannot apply"
+                    );
+                }
+                if first_file != file {
+                    anyhow::bail!(
+                        "EFI/{name} would be both a file and a directory on the ESP, which bootupd cannot apply"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The entries of `tree`, the directories that lead to its files and the
+    /// files, by their FAT names, failing on one that FAT may alias to another
+    fn tree_names(tree: &filetree::FileTree) -> Result<HashMap<Vec<u8>, (&str, bool)>> {
+        let mut names = HashMap::new();
+        for path in tree.children.keys() {
+            // Outermost first
+            let mut prefixes = Utf8Path::new(path).ancestors().collect::<Vec<_>>();
+            prefixes.reverse();
+            for prefix in prefixes.into_iter().filter(|p| !p.as_str().is_empty()) {
+                one_entry(&mut names, prefix.as_str(), prefix.as_str() == path)?;
+            }
+        }
+        let mut sorted = names.values().map(|(name, _)| *name).collect::<Vec<_>>();
+        sorted.sort();
+        for name in sorted.into_iter().map(Utf8Path::new) {
+            if name
+                .file_name()
+                .is_some_and(|n| fat_short_name_like(n.as_ref()))
+            {
+                anyhow::bail!(
+                    "EFI/{name} has a name the ESP's FAT file system may give another entry as its short name, which bootupd cannot apply"
+                );
+            }
+        }
+        Ok(names)
+    }
+    let mut update_dirs = update
+        .children
+        .keys()
+        .filter_map(|path| path.split_once('/').map(|(dir, _)| dir))
+        .collect::<Vec<_>>();
+    update_dirs.sort();
+    if let Some(dir) = update_dirs.into_iter().find(|dir| dir.ends_with('.')) {
+        anyhow::bail!(
+            "bootupd cannot apply EFI/{dir}, whose name ends in a dot that the ESP's FAT file system drops"
+        );
+    }
+    let mut dirs = HashMap::new();
+    for path in current
+        .into_iter()
+        .flat_map(|tree| tree.children.keys())
+        .chain(update.children.keys())
+    {
+        if let Some((dir, _)) = path.split_once('/') {
+            one_entry(&mut dirs, dir, false)?;
+        }
+    }
+    let current_names = current.map(tree_names).transpose()?;
+    let update_names = tree_names(update)?;
+    if let Some(current_names) = current_names {
+        let mut files = update_names
+            .values()
+            .filter(|(_, file)| *file)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+        files.sort();
+        for name in files {
+            if let Some((dir, false)) = current_names.get(&filetree::fat_key(Path::new(name))) {
+                anyhow::bail!(
+                    "The update would replace the directory EFI/{dir} with the file EFI/{name}, which bootupd cannot apply"
+                );
+            }
         }
     }
     Ok(())
@@ -3147,6 +3314,232 @@ Boot0003* test";
             .expect_err("missing component must be an error");
         assert!(err.to_string().contains("no 'systemd-boot' component"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_update_names() -> Result<()> {
+        use crate::filetree::FileTree;
+
+        let tree_from = |files: &[String]| -> Result<FileTree> {
+            let payload = tempfile::tempdir()?;
+            for f in files {
+                let p = payload.path().join(f);
+                std::fs::create_dir_all(p.parent().unwrap())?;
+                std::fs::write(&p, f)?;
+            }
+            FileTree::new_from_dir(
+                &Dir::open_ambient_dir(payload.path(), ambient_authority())?,
+                None,
+            )
+        };
+        let staged_max = "x".repeat(255 - filetree::TMP_PREFIX.len());
+        ensure_update_names(&tree_from(&[
+            format!("fedora/{SHIM}"),
+            "fedora/help-debug.txt".into(),
+            format!("{staged_max}/note.txt"),
+            "y".repeat(staged_max.len()),
+        ])?)?;
+        // The file tree records the size, so a large file need not be written.
+        let mut big = tree_from(&["fedora/big.img".into()])?;
+        big.children.get_mut("fedora/big.img").unwrap().size = u64::from(u32::MAX);
+        ensure_update_names(&big)?;
+        big.children.get_mut("fedora/big.img").unwrap().size = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            ensure_update_names(&big).unwrap_err().to_string(),
+            "EFI/fedora/big.img is a file too large for the ESP's FAT file system, which bootupd cannot apply"
+        );
+        for (files, refused) in [
+            (
+                vec!["fedora/help:debug.txt".to_string()],
+                "EFI/fedora/help:debug.txt has a name the ESP's FAT file system cannot hold, which bootupd cannot apply".to_string(),
+            ),
+            (
+                vec![format!("{staged_max}x/note.txt")],
+                format!("EFI/{staged_max}x has a name too long for bootupd to stage, which bootupd cannot apply"),
+            ),
+            (
+                vec![format!("{staged_max}x")],
+                format!("EFI/{staged_max}x has a name too long for bootupd to stage, which bootupd cannot apply"),
+            ),
+        ] {
+            let err = ensure_update_names(&tree_from(&files)?).unwrap_err();
+            assert_eq!(err.to_string(), refused, "{files:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_one_spelling() -> Result<()> {
+        use crate::filetree::FileTree;
+
+        let tree_from = |files: &[String]| -> Result<FileTree> {
+            let payload = tempfile::tempdir()?;
+            for f in files {
+                let p = payload.path().join(f);
+                std::fs::create_dir_all(p.parent().unwrap())?;
+                std::fs::write(&p, f)?;
+            }
+            FileTree::new_from_dir(
+                &Dir::open_ambient_dir(payload.path(), ambient_authority())?,
+                None,
+            )
+        };
+        let current = tree_from(&[format!("fedora/{SHIM}"), format!("fedora/{BOOTLOADER_BIN}")])?;
+        let bin_upper = BOOTLOADER_BIN.to_ascii_uppercase();
+        // An update that keeps the names, adds new ones, or names a file in
+        // the same directory another way, which apply_diff removes before it
+        // writes the new name
+        for update in [
+            vec![format!("fedora/{SHIM}"), format!("fedora/{BOOTLOADER_BIN}")],
+            vec![
+                format!("fedora/{SHIM}"),
+                format!("fedora/{BOOTLOADER_BIN}"),
+                "fedora/mmx64.efi".into(),
+                "BOOT/fbx64.efi".into(),
+            ],
+            vec![format!("fedora/{SHIM}"), format!("fedora/{bin_upper}")],
+            vec![
+                format!("fedora/{SHIM}"),
+                format!("fedora/{BOOTLOADER_BIN}."),
+            ],
+        ] {
+            ensure_one_spelling(Some(&current), &tree_from(&update)?)?;
+        }
+        let refused = |current: Option<&FileTree>, update: &[String], first: &str, second: &str| {
+            let err = ensure_one_spelling(current, &tree_from(update)?).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "One ESP entry would be named both EFI/{first} and EFI/{second}, which bootupd cannot apply"
+                ),
+                "{update:?}"
+            );
+            anyhow::Ok(())
+        };
+        // A directory directly below EFI named another way
+        refused(
+            Some(&current),
+            &[
+                format!("fedora/{SHIM}"),
+                format!("fedora/{BOOTLOADER_BIN}"),
+                "FEDORA/extra.efi".into(),
+            ],
+            "fedora",
+            "FEDORA",
+        )?;
+        refused(
+            Some(&current),
+            &[format!("FEDORA/{SHIM}"), format!("FEDORA/{BOOTLOADER_BIN}")],
+            "fedora",
+            "FEDORA",
+        )?;
+        // An entry named two ways within the update, which adoption checks
+        // alone
+        let both = [
+            format!("fedora/{SHIM}"),
+            format!("fedora/{bin_upper}"),
+            format!("fedora/{BOOTLOADER_BIN}"),
+        ];
+        refused(
+            Some(&current),
+            &both,
+            &format!("fedora/{bin_upper}"),
+            &format!("fedora/{BOOTLOADER_BIN}"),
+        )?;
+        refused(
+            None,
+            &both,
+            &format!("fedora/{bin_upper}"),
+            &format!("fedora/{BOOTLOADER_BIN}"),
+        )?;
+        // An installed tree that already names a file two ways, as an older
+        // bootupd could record copies of one file. Dropping one name would
+        // remove the file.
+        let aliased = tree_from(&[
+            format!("fedora/{SHIM}"),
+            format!("fedora/{bin_upper}"),
+            format!("fedora/{BOOTLOADER_BIN}"),
+        ])?;
+        refused(
+            Some(&aliased),
+            &[format!("fedora/{SHIM}"), format!("fedora/{BOOTLOADER_BIN}")],
+            &format!("fedora/{bin_upper}"),
+            &format!("fedora/{BOOTLOADER_BIN}"),
+        )?;
+        // An entry that is both a file and a directory, as components merged
+        // into one tree can make one
+        let mut merged = tree_from(&[format!("fedora/{SHIM}"), "assets".into()])?;
+        merged
+            .children
+            .extend(tree_from(&["assets/note.txt".into()])?.children);
+        let err = ensure_one_spelling(Some(&current), &merged).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "EFI/assets would be both a file and a directory on the ESP, which bootupd cannot apply"
+        );
+        // A directory directly below EFI with a trailing dot, which FAT drops
+        let err = ensure_one_spelling(
+            Some(&current),
+            &tree_from(&[format!("fedora/{SHIM}"), "assets./note.txt".into()])?,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "bootupd cannot apply EFI/assets., whose name ends in a dot that the ESP's FAT file system drops"
+        );
+        let refused_with = |current: Option<&FileTree>, update: &[String], message: &str| {
+            let err = ensure_one_spelling(current, &tree_from(update)?).unwrap_err();
+            assert_eq!(err.to_string(), message, "{update:?}");
+            anyhow::Ok(())
+        };
+        let with = |tree: &[String], more: &[&str]| -> Vec<String> {
+            tree.iter()
+                .cloned()
+                .chain(more.iter().map(|m| m.to_string()))
+                .collect()
+        };
+        let base = [format!("fedora/{SHIM}"), format!("fedora/{BOOTLOADER_BIN}")];
+        // A file where the installed files have a directory, which apply_diff
+        // cannot stage, but not the other way round
+        let assets = tree_from(&with(&base, &["fedora/assets/old.txt", "BOOT/old.txt"]))?;
+        for (file, dir) in [
+            ("fedora/assets", "fedora/assets"),
+            ("fedora/ASSETS", "fedora/assets"),
+            ("BOOT", "BOOT"),
+        ] {
+            refused_with(
+                Some(&assets),
+                &with(&base, &[file]),
+                &format!("The update would replace the directory EFI/{dir} with the file EFI/{file}, which bootupd cannot apply"),
+            )?;
+        }
+        let assets_file = tree_from(&with(&base, &["fedora/assets"]))?;
+        ensure_one_spelling(
+            Some(&assets_file),
+            &tree_from(&with(&base, &["fedora/assets/new.txt"]))?,
+        )?;
+        ensure_one_spelling(None, &tree_from(&with(&base, &["fedora/assets"]))?)?;
+        // Names like those vfat makes up for long names, in the update
+        for (more, name) in [
+            ("fedora/RELEAS~1", "fedora/RELEAS~1"),
+            ("fedora/RELEAS~1/notes.txt", "fedora/RELEAS~1"),
+        ] {
+            let message = format!(
+                "EFI/{name} has a name the ESP's FAT file system may give another entry as its short name, which bootupd cannot apply"
+            );
+            refused_with(Some(&current), &with(&base, &[more]), &message)?;
+            refused_with(None, &with(&base, &[more]), &message)?;
+        }
+        // Also in the installed files, where it may be the short name of
+        // another, which dropping it would remove
+        let tilde = tree_from(&with(&base, &["fedora/RELEAS~1", "fedora/release-notes"]))?;
+        refused_with(
+            Some(&tilde),
+            &with(&base, &["fedora/release-notes"]),
+            "EFI/fedora/RELEAS~1 has a name the ESP's FAT file system may give another entry as its short name, which bootupd cannot apply",
+        )?;
+        ensure_one_spelling(None, &current)?;
         Ok(())
     }
 
