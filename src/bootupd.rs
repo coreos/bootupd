@@ -602,7 +602,8 @@ impl PayloadBootloaders {
 /// for `status`, `src_root` need not be booted. See README-devel.md and
 /// [`combine_payload_bootloaders`] for how the selected components are
 /// combined. A `src_root` or selected payload that cannot be read is an error,
-/// even for a component `install` would skip.
+/// even for a component `install` would skip. So is an EFI payload that
+/// carries a bootloader `install` would refuse.
 #[context("Listing the bootloaders of the update payload")]
 pub(crate) fn payload_bootloaders(
     src_root: &str,
@@ -1474,16 +1475,21 @@ mod tests {
             }
             let data_name = components["EFI"].component_update_data_name();
             component::write_update_metadata(root.as_str(), data_name, &meta(Some(Systemd)))?;
-            let available = if with_shim {
-                vec![Grub, Systemd]
-            } else {
-                vec![]
-            };
+            let efi = ["EFI".to_string()];
+            if !with_shim {
+                // `install` would refuse both bootloaders, also without
+                // --component.
+                for components in [Some(&efi[..]), None] {
+                    let err = payload_bootloaders(root.as_str(), false, components).unwrap_err();
+                    let err = format!("{err:#}");
+                    assert!(err.contains(&format!("Failed to find {SHIM}")), "{err}");
+                }
+                continue;
+            }
             let expected = PayloadBootloaders {
-                available,
+                available: vec![Grub, Systemd],
                 default: Some(Systemd),
             };
-            let efi = ["EFI".to_string()];
             let payload = payload_bootloaders(root.as_str(), false, Some(&efi))?;
             assert_eq!(payload, expected, "{with_shim}");
             // Without --component, the BIOS component has no update metadata
@@ -1799,6 +1805,58 @@ initrdefi /ostree/rhcos-bf3b382/initramfs.img
     #[cfg(efi_arch)]
     fn test_device() -> Device {
         serde_json::from_value(serde_json::json!({"name": "vda", "size": 1})).unwrap()
+    }
+
+    /// `install` reads the EFI payload only within the source root, also to
+    /// choose the bootloader.
+    #[test]
+    #[cfg(efi_arch)]
+    fn test_install_reads_the_payload_within_the_source_root() -> Result<()> {
+        use crate::efi::{BOOTLOADER_BIN, SHIM};
+        use clap::Parser;
+        let payload = |dir: &Utf8Path, components: &[&str]| -> Result<()> {
+            for component in components {
+                let binary = if *component == "shim" {
+                    SHIM
+                } else {
+                    BOOTLOADER_BIN
+                };
+                write_empty(dir, &format!("{component}/1.0-1/EFI/fedora/{binary}"))?;
+            }
+            Ok(())
+        };
+        let td = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(td.path()).unwrap();
+        // Without a default, `install` chooses the bootloader from the payload.
+        let efi_json = root.join("usr/lib/bootupd/updates/EFI.json");
+        std::fs::create_dir_all(efi_json.parent().unwrap())?;
+        std::fs::write(
+            &efi_json,
+            r#"{"timestamp":"2026-11-16T17:14:09Z","version":"grub2 1.0-1,shim 1.0-1,systemd-boot 1.0-1","versions":[{"name":"grub2","evr":"1.0-1"},{"name":"shim","evr":"1.0-1"},{"name":"systemd-boot","evr":"1.0-1"}],"default-bootloader":null}"#,
+        )?;
+        let dest = tempfile::tempdir()?;
+        let dest = Utf8Path::from_path(dest.path()).unwrap();
+        let args = ["install", "--src-root", root.as_str(), "--component", "EFI"];
+        let opts = InstallOpts::try_parse_from(args.iter().chain([&dest.as_str()]))?;
+        // A link within the source root, where `install` gets to the ESP
+        let efilib = root.join("usr/lib/efi");
+        payload(&root.join("usr/lib/efi.real"), &["grub2", "shim"])?;
+        std::os::unix::fs::symlink("efi.real", &efilib)?;
+        let err = install(&opts, &[], ConfigMode::None).unwrap_err();
+        assert!(format!("{err:#}").contains("no mounted ESP"), "{err:#}");
+        // A link out of it. Two bootloaders there would fail the choice
+        // differently, if it read the payload first.
+        let outside = tempfile::tempdir()?;
+        let outside = Utf8Path::from_path(outside.path()).unwrap();
+        payload(outside, &["grub2", "shim", "systemd-boot"])?;
+        std::fs::remove_file(&efilib)?;
+        std::os::unix::fs::symlink(outside, &efilib)?;
+        let err = install(&opts, &[], ConfigMode::None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("opening update dir usr/lib/efi"),
+            "{err:#}"
+        );
+        Ok(())
     }
 
     /// `install`'s choice, from its options, for the EFI component
