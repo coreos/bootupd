@@ -159,11 +159,15 @@ impl SavedState {
                     // all the ESPs and making sure they're all the same...
                     let esp = device.find_first_colocated_esp()?;
 
-                    // According to BLS, the ESP should be mounted at /boot or /boot/efi
-                    // which the following method already checks
-                    let mounted = efi
-                        .ensure_mounted_esp(root_path, Path::new(&esp.path()))
-                        .context("Mounting ESP")?;
+                    // According to BLS, the ESP should be mounted at /boot or /boot/efi.
+                    // As before, read the file from an ESP mounted there, whichever it
+                    // is, since update_state() writes to it.
+                    let mounted = match efi.get_mounted_esp(root_path)? {
+                        Some(mounted) => mounted,
+                        None => efi
+                            .mount_esp_device(root_path, &esp, std::slice::from_ref(&esp))
+                            .context("Mounting ESP")?,
+                    };
 
                     let dir = Dir::open_ambient_dir(&mounted, ambient_authority())?;
 
@@ -244,6 +248,16 @@ impl StateLockGuard {
         return self.write_grub_statefile(state);
     }
 
+    #[context("Updating state")]
+    #[cfg(not(efi_arch))]
+    pub(crate) fn update_state_before_update(
+        &mut self,
+        state: &SavedState,
+        _bootloader: Bootloader,
+    ) -> Result<()> {
+        return self.write_grub_statefile(state);
+    }
+
     /// Atomically replace the on-disk state with a new version.
     #[context("Updating state")]
     #[cfg(efi_arch)]
@@ -251,6 +265,31 @@ impl StateLockGuard {
         &mut self,
         state: &SavedState,
         bootloader: Bootloader,
+    ) -> Result<()> {
+        self.write_state(state, bootloader, false)
+    }
+
+    /// Like [`Self::update_state`], before an update starts. An ESP mounted
+    /// beside the ESP mounted under the root gets the files of the mounted
+    /// one only during the update. So it keeps its own state until the update
+    /// has synchronized it, and an interrupted update leaves it a state that
+    /// describes its files.
+    #[context("Updating state")]
+    #[cfg(efi_arch)]
+    pub(crate) fn update_state_before_update(
+        &mut self,
+        state: &SavedState,
+        bootloader: Bootloader,
+    ) -> Result<()> {
+        self.write_state(state, bootloader, true)
+    }
+
+    #[cfg(efi_arch)]
+    fn write_state(
+        &mut self,
+        state: &SavedState,
+        bootloader: Bootloader,
+        skip_beside_mounted: bool,
     ) -> Result<()> {
         if bootloader == Bootloader::Grub {
             return self.write_grub_statefile(state);
@@ -267,12 +306,28 @@ impl StateLockGuard {
 
         let serialized_state = serde_json::to_vec(state).context("Serializing state")?;
 
-        for esp in all_esps {
-            let efi = Efi::default();
-
-            let mounted = efi
-                .ensure_mounted_esp(self.sysroot_path.as_std_path(), Path::new(&esp.path()))
-                .context("Mounting ESP")?;
+        // Skip an ESP that the EFI component skips too, see run_update()
+        let installed = state
+            .installed
+            .get("EFI")
+            .and_then(|content| content.filetree.as_ref());
+        let efi = Efi::default();
+        for esp in all_esps.iter() {
+            let Some(mounted) = efi
+                .mount_installed_esp(self.sysroot_path.as_std_path(), esp, &all_esps, |esp| {
+                    match installed {
+                        Some(tree) => crate::efi::holds_any_of(tree, esp),
+                        None => Ok(esp.join("EFI").try_exists()?),
+                    }
+                })
+                .context("Mounting ESP")?
+            else {
+                continue;
+            };
+            if skip_beside_mounted && efi.mounted_beside_another() {
+                efi.unmount()?;
+                continue;
+            }
 
             let dir = Dir::open_ambient_dir(&mounted, ambient_authority())?;
 
@@ -287,7 +342,7 @@ impl StateLockGuard {
             fsfreeze_thaw_cycle(dir.reopen_as_ownedfd()?)?;
             drop(dir);
             // This takes care of not unmounting ESP if it was already mounted
-            drop(efi);
+            efi.unmount()?;
         }
 
         Ok(())
